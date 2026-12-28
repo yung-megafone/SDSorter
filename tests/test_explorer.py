@@ -24,6 +24,14 @@ class FormattingTests(unittest.TestCase):
         ):
             self.assertEqual(expected, explorer.format_duration(seconds))
 
+    def test_average_airtime_per_day(self):
+        for seconds, days, expected in (
+            (116982, 47, "32 h 29 min of airtime, about 41 min per day heard"),
+            (30, 4, "30.0 s of airtime, about 7.5 s per day heard"),
+            (7500, 2, "2 h 05 min of airtime, about 1 h 02 min per day heard"),
+        ):
+            self.assertEqual(expected, explorer.describe_airtime(seconds, days))
+
     def test_identifiers_sort_by_value(self):
         subjects = [Subject("radio", "", text) for text in ("Car", "100", "9", "02-063")]
         ordered = sorted(subjects, key=explorer.identifier_sort_key)
@@ -80,6 +88,7 @@ class ExplorerPanelTests(ExplorerPanelTestCase):
         self.open(FIRE)
         self.assertIn("Fire  100", panel.title_label.cget("text"))
         summary = panel.summary_label.cget("text")
+        self.assertIn("3.0 s of airtime, about 3.0 s per day heard", summary)
         self.assertIn("Heard on 1 of 2 covered days", summary)
         self.assertIn("Not enough data yet", summary)
         self.assertIn("1 burst per active day", summary)

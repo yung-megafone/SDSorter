@@ -28,6 +28,7 @@ from sdsorter_activity import (
     SCANNER_SILENCE_MINUTES,
     describe_bursts,
     describe_usual_hours,
+    format_gap,
 )
 from sdsorter_index import open_index_for_reading
 from sdsorter_queries import Filters, Subject, SubjectDetails
@@ -77,6 +78,14 @@ def format_duration(seconds: Optional[float]) -> str:
     if hours:
         return f"{hours:,} h {minutes:02d} min"
     return f"{minutes} min {whole_seconds:02d} s"
+
+
+def describe_airtime(seconds: float, days_heard: int) -> str:
+    """Describe total airtime and the average over the days with recordings."""
+    average = seconds / days_heard
+    # Whole minutes are precise enough for an average.
+    average_text = format_duration(average) if average < 60 else format_gap(average)
+    return f"{format_duration(seconds)} of airtime, about {average_text} per day heard"
 
 
 def format_radio(subject: Subject, name: str) -> str:
@@ -1173,7 +1182,8 @@ class ExplorerPanel(ttk.Frame):
             return "Not heard with the current filters."
         lines = [
             f"First heard {details.first_heard[:16]}, last heard {details.last_heard[:16]}",
-            f"{details.recordings:,} recordings, {format_duration(details.airtime)} of airtime",
+            f"{details.recordings:,} recordings, "
+            + describe_airtime(details.airtime, len(details.recordings_per_day)),
             describe_usual_hours(details.usual_hours),
         ]
         if details.bursts is not None:
