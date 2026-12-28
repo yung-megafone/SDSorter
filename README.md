@@ -3,9 +3,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.2-blue" />
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" />
-  <img src="https://img.shields.io/badge/license-MIT-green" />
+  <a href="https://github.com/yung-megafone/SDSorter/releases"><img src="https://img.shields.io/badge/release-v0.4.2-2b5797?style=for-the-badge" alt="Release v0.4.2" /></a>
+  <a href="docs/GETTING_STARTED.md"><img src="https://img.shields.io/badge/platform-Windows_%7C_Linux-555?style=for-the-badge" alt="Platform: Windows and Linux" /></a>
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/python-3.8+-3776AB?logo=python&logoColor=white&style=for-the-badge" alt="Python 3.8 or later" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-2e8b57?style=for-the-badge" alt="License: Apache 2.0" /></a>
 </p>
 
 <p align="center">
@@ -15,171 +16,95 @@
 
 ---
 
-## Overview
+Uniden SDS scanners fill SD cards with **thousands of WAV files**, and every one of them records who talked, where and when. SDSorter files them into `YYYY/MM/DD` folders, then shows you what is in them:
 
-Uniden SDS radios (and similar systems) generate **thousands of WAV files rapidly**.  
-Managing them manually becomes unmanageable — Explorer slows down, SD cards fill, and archives turn into chaos.
+- **When is this talkgroup used?** "Heard on 49 of 70 covered days, mostly 06:00-09:00 and 14:00-16:00"
+- **Who is on it?** Every radio heard on it, and every other talkgroup those radios use
+- **What did they say?** Double-click to play any recording
 
-**SDSorter automates that process.**
+Everything stays on your computer.
 
-Point it at your ingest folder or SD card, and it organizes recordings into:
+![The Explore tab showing when a talkgroup is used](docs/images/explore-talkgroup.png)
 
-```
+<p align="center"><i>All names and IDs in the screenshots are made up.</i></p>
 
-YYYY/MM/DD/
+## Start here
 
-````
+| You want to | Read |
+| --- | --- |
+| Go from an SD card to exploring your recordings | **[Getting started](docs/GETTING_STARTED.md)** |
+| Look up a tab, button or column | **[User manual](docs/USER_MANUAL.md)** |
+| Merge renamed or misspelled systems, departments and channels | [Merging names](docs/NAMES.md) |
+| Know what the numbers mean, and what they do not | [How it works](docs/HOW_IT_WORKS.md) |
+| Fix a problem, or move or reset the index | [Troubleshooting](docs/TROUBLESHOOTING.md) |
+| Read Uniden's WAV metadata in your own program | [WAV format](docs/WAV_FORMAT.md) |
+| See what changed | [Changelog](CHANGELOG.md) |
+| Run the tests or change the code | [Contributing](CONTRIBUTING.md) |
 
-Now with a **full GUI, real-time metrics, and dataset analysis tools** — built for handling *hundreds of thousands to millions of files.*
+## Install
 
----
+> [!IMPORTANT]
+> The v0.4.2 downloads do **not** have the Explore tab, the index or name merging yet, and their **move mode can lose recordings that share a filename**. Run from source to get the current version.
 
-## Features
-
-### Core Sorting
-- **Streaming**: Works through folders without loading the whole file list
-- **Safe by default**: Copies unless you choose to move
-- **Never overwrites**: Identical files count as already sorted. Different files with the same name are saved as `name_1.wav`, `name_2.wav` and so on
-- **Dry run**: Preview the result, including name collisions, without changing anything
-- **Scanner-native support**: SDS100/200 naming (`YYYY-MM-DD_hh-mm-ss.wav`)
-
-### GUI
-- Modern interface with a plain tkinter fallback
-- Real-time progress + stats
-- One-click folder selection
-- Built-in log viewer
-- Safe job cancellation
-
-### Live Metrics
-- Files processed
-- Files/sec (true rate)
-- Elapsed time
-- Stable UI (no shifting elements)
-
-### Analysis Mode
-- Scan datasets without modifying files
-- Remembers what it has read, so later scans only read new or changed files
-- Counts a recording once, even if copies exist in several folders
-- Reads talkgroup IDs and radio IDs, in decimal or hex
-- Generate insights:
-  - File counts
-  - Time distribution
-  - Density patterns
-- Export CSV
-- Built-in charts, with a heatmap for one year or all years
-
-### Explorer
-- Click a talkgroup to see when it is used and which radios use it
-- Click a radio to see every talkgroup it was heard on
-- Usual hours in words, such as "Heard on 12 of 30 covered days, mostly 06:00-09:00"
-- Bursts: how many on a typical active day, and how far apart
-- Heatmap, daily timeline and recordings for each, with double-click playback
-- Filter by system, department, dates or text; export any table to CSV
-- Merge renamed or misspelled systems, departments and channels with **Names...**
-
-#### Merging names
-
-Rules rename things in the index only; recordings are never changed, and removing a rule brings the old names back. A rule is either exact (`SC21` to `STARCOM21`) or a regular expression that must match the whole name:
-
-| Pattern | Replace with | Result |
-| --- | --- | --- |
-| `ISP Troop (\d+) // (.+)` | `ISP Troop \1 - \2` | `ISP Troop 3 // Chicago` becomes `ISP Troop 3 - Chicago` |
-
-SDSorter also suggests merges, based on shared talkgroups and similar spelling. Nothing is merged until you accept it. Rules are saved in `sdsorter_name_rules.json` in the data folder and also apply to later scans.
-
-### Reliability
-- Handles **millions of files**
-- Avoids:
-  - Explorer slowdowns
-  - UI freezing
-  - Memory spikes
-- Continues past errors
-
----
-
-## Installation / Usage
-
-### Windows (Recommended)
-
-**Installer**
-- Download: `SDSorter_Setup_v0.4.2.exe`
-- Standard install
-
-**Portable**
-- Download: `SDSorter_Portable_v0.4.2.zip`
-- Extract and run `SDSorter.exe`
-
----
-
-### Cross-Platform (Python)
-
-Requires Python 3.8+ with tkinter. CustomTkinter and Matplotlib are optional: without them you get a plain interface and no chart window.
+**From source.** Needs Python 3.8 or later with tkinter. The two packages are optional: without them you get a plain interface and no Analyze charts.
 
 ```bash
+git clone https://github.com/yung-megafone/SDSorter.git
+cd SDSorter
 pip install customtkinter matplotlib
-```
-
-Run:
-
-```bash
 python sdsorter.py
 ```
 
-There is currently no command-line mode.
+**Windows downloads.** The [v0.4.2 release](https://github.com/yung-megafone/SDSorter/releases/tag/v0.4.2) has an installer (`SDSorter_Setup_v0.4.2.exe`) and a portable version (`SDSorter_Portable_v0.4.2.zip`).
 
----
+## What it does
 
-## Where data is stored
+### Sort
 
-The index, settings and error log are kept in:
+- Files recordings into `YYYY/MM/DD` by the date in the filename
+- **Never overwrites.** Identical files count as already sorted, and different files with the same name are saved as `name_1.wav`, `name_2.wav`
+- Copies unless you choose to move, with a dry run to check first
 
-| Version | Folder |
-| --- | --- |
-| Windows installer | `%LOCALAPPDATA%\SDSorter` |
-| Windows portable | Beside `SDSorter.exe` |
-| Linux | `~/.local/share/SDSorter` |
-| macOS | `~/Library/Application Support/SDSorter` |
+### Analyze
 
-Set `SDSORTER_DATA_DIR` to use another folder. Settings from older versions are imported automatically. The index holds only metadata, never audio; deleting it loses the history of recordings whose files are gone.
+- Reads talkgroups, radio IDs, systems and channels from the scanner's own metadata, in decimal or hex
+- Remembers what it has read, so later scans read only new or changed files. Tried with an archive of 1.36 million files
+- Counts a recording once, even if you have several copies
+- Exports CSV and JSON, and draws charts
 
----
+### Explore
 
-## Tests
+- Usual hours, bursts, airtime, a weekday and hour heatmap and a daily timeline for every talkgroup and radio
+- Click from a talkgroup to its radios, and from a radio to its talkgroups
+- Filter by system, department, dates or text, and export any table to CSV
+- Merge names that changed or were misspelled, with exact or regex rules and suggestions. Your recordings are never changed
 
-```bash
-python -m unittest
-```
-
-To include the real-recording test, set `SDSORTER_FIXTURES` to the `wavparse/fixtures` folder of a [Bearcatter](https://github.com/Bearcatter/bearcatter) clone.
-
----
-
-## Who is this for?
-
-* SDS100/200 users overwhelmed with recordings
-* SDR / scanner hobbyists archiving long-term
-* Data hoarders managing massive datasets
-* Anyone who’s ever said:
-
-  > “I’ll sort it later…”
-
----
+![The talkgroups one radio was heard on](docs/images/explore-radio.png)
 
 ## Roadmap
 
-* Channel / department-aware sorting
-* Config profiles
-* Improved UI scaling + polish
+- Sorting into channel or department folders
+- Config profiles
+- Improved UI scaling and polish
 
----
+## Who is this for?
 
-## Author
+- SDS100/200 users overwhelmed with recordings
+- Scanner hobbyists archiving long-term
+- Data hoarders managing massive datasets
+- Anyone who has ever said:
 
-Built out of frustration, caffeine, and way too many files
-**yung-megafone**
-
----
+  > "I'll sort it later..."
 
 ## License
 
-MIT — free to use, modify, and improve
+[Apache License 2.0](LICENSE). You may use, change and share SDSorter, also commercially, as long as you keep the copyright and license notices, pass on the [NOTICE](NOTICE) file that credits the author, and mark the files you changed.
+
+The metadata offsets build on the work of the [Bearcatter](https://github.com/Bearcatter/bearcatter) project.
+
+SDSorter is an independent project and is not affiliated with Uniden.
+
+---
+
+Built out of frustration, caffeine, and way too many files.
+**yung-megafone**
