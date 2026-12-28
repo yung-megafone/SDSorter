@@ -37,13 +37,14 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
 ## Features
 
 ### Core Sorting
-- **High performance**: Streaming walker + multi-threaded I/O
-- **Safe by default**: Copy unless explicitly set to move
-- **Flexible formats**: WAV, MP3, M4A (timestamp-based)
+- **Streaming**: Works through folders without loading the whole file list
+- **Safe by default**: Copies unless you choose to move
+- **Never overwrites**: Identical files count as already sorted. Different files with the same name are saved as `name_1.wav`, `name_2.wav` and so on
+- **Dry run**: Preview the result, including name collisions, without changing anything
 - **Scanner-native support**: SDS100/200 naming (`YYYY-MM-DD_hh-mm-ss.wav`)
 
 ### GUI
-- Modern interface (no CLI required)
+- Modern interface with a plain tkinter fallback
 - Real-time progress + stats
 - One-click folder selection
 - Built-in log viewer
@@ -62,7 +63,7 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
   - Time distribution
   - Density patterns
 - Export CSV
-- Built-in charts
+- Built-in charts, with a heatmap for one year or all years
 
 ### Reliability
 - Handles **millions of files**
@@ -90,68 +91,19 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
 
 ### Cross-Platform (Python)
 
-Requires Python 3.8+
+Requires Python 3.8+ with tkinter. CustomTkinter and Matplotlib are optional: without them you get a plain interface and no chart window.
 
 ```bash
-pip install tqdm customtkinter matplotlib
-````
+pip install customtkinter matplotlib
+```
 
-Run GUI:
+Run:
 
 ```bash
 python sdsorter.py
 ```
 
-Run CLI:
-
-```bash
-python sdsorter.py SRC_PATH DST_PATH [options]
-```
-
----
-
-## Quickstart (CLI)
-
-Dry run (safe preview):
-
-```powershell
-python sdsorter.py D:\Ingest E:\Archive --dry-run -v
-```
-
-Real copy:
-
-```powershell
-python sdsorter.py D:\Ingest E:\Archive --workers 6 --skip-errors -v --logfile sort.log
-```
-
-Move (destructive):
-
-```powershell
-python sdsorter.py D:\Ingest E:\Archive --move --readonly --workers 4
-```
-
-Use modified time:
-
-```powershell
-python sdsorter.py D:\Ingest E:\Archive --date-source mtime
-```
-
----
-
-## Options
-
-| Flag            | Description                                       |
-| --------------- | ------------------------------------------------- |
-| `--move`        | Move instead of copy (destructive across devices) |
-| `--dry-run`     | Preview only                                      |
-| `--readonly`    | Mark destination files read-only                  |
-| `--skip-errors` | Continue on errors                                |
-| `--date-source` | `filename` (default) or `mtime`                   |
-| `--ext`         | Restrict extensions (default: `.wav`)             |
-| `--workers`     | Parallel workers (SSD: 4–8, HDD: 2–3)             |
-| `-v` / `-vv`    | Verbosity                                         |
-| `-q`            | Quiet mode                                        |
-| `--logfile`     | Output logs to file                               |
+There is currently no command-line mode.
 
 ---
 

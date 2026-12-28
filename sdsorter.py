@@ -22,6 +22,8 @@ Optional dependencies:
 from __future__ import annotations
 
 import csv
+import errno
+import filecmp
 import json
 import os
 import queue
@@ -30,6 +32,7 @@ import shutil
 import stat
 import struct
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -68,6 +71,9 @@ APP_SUBTITLE = "Scanner sorting and RIFF metadata analysis"
 APPLICATION_SETTINGS_FILENAME = "sdsorter_settings.json"
 APPLICATION_ERROR_LOG_FILENAME = "sdsorter_errors.log"
 
+WINDOWS_ERROR_NOT_SAME_DEVICE = 17
+ALL_YEARS_LABEL = "All years"
+
 SDS_RECORDING_FILENAME_DATE_REGEX = re.compile(
     r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})_"
 )
@@ -86,6 +92,26 @@ class SortOperationOptions:
     skip_individual_file_errors: bool = True
     date_source_mode: str = "filename"
     allowed_file_extensions: tuple[str, ...] = (".wav",)
+
+
+@dataclass
+class SortOperationResults:
+    processed_file_count: int = 0
+    error_count: int = 0
+    already_sorted_count: int = 0
+    renamed_count: int = 0
+    was_cancelled: bool = False
+    was_dry_run: bool = False
+
+    def describe_counts(self) -> str:
+        """Return the counts as one line for the log and status label."""
+        renamed_text = "would be renamed" if self.was_dry_run else "renamed"
+        return (
+            f"{self.processed_file_count:,} files · "
+            f"{self.already_sorted_count:,} already sorted · "
+            f"{self.renamed_count:,} {renamed_text} · "
+            f"{self.error_count:,} errors"
+        )
 
 
 @dataclass
@@ -214,25 +240,142 @@ def count_matching_source_files(
     return matching_file_count
 
 
+def files_have_identical_content(first_path: Path, second_path: Path) -> bool:
+    """Compare two files byte for byte."""
+    # Clear the cache: filecmp trusts size and mtime, which is not enough
+    # before deleting a recording.
+    filecmp.clear_cache()
+    return filecmp.cmp(str(first_path), str(second_path), shallow=False)
+
+
+def choose_collision_safe_destination(
+    source_file_path: Path,
+    destination_day_directory: Path,
+    planned_destinations: Optional[dict[str, Path]] = None,
+) -> tuple[Path, bool]:
+    """
+    Find a destination that never overwrites a different recording.
+
+    Tries name.wav, name_1.wav, name_2.wav and so on. planned_destinations maps
+    destinations a dry run has already handed out to their source files.
+
+    Returns:
+        destination_path, identical_file_is_already_there
+    """
+    suffix_number = 0
+    while True:
+        candidate_name = source_file_path.name
+        if suffix_number:
+            candidate_name = (
+                f"{source_file_path.stem}_{suffix_number}{source_file_path.suffix}"
+            )
+        candidate_path = destination_day_directory / candidate_name
+
+        existing_file_path: Optional[Path] = None
+        if os.path.lexists(candidate_path):
+            existing_file_path = candidate_path
+        elif planned_destinations is not None:
+            existing_file_path = planned_destinations.get(
+                os.path.normcase(str(candidate_path))
+            )
+
+        if existing_file_path is None:
+            return candidate_path, False
+
+        if existing_file_path.is_file() and files_have_identical_content(
+            source_file_path, existing_file_path
+        ):
+            return candidate_path, True
+
+        suffix_number += 1
+
+
+def rename_without_overwriting(source_path: Path, destination_path: Path) -> None:
+    """Rename within one filesystem, raising FileExistsError if the name is taken."""
+    if os.name == "nt":
+        os.rename(source_path, destination_path)  # Windows refuses to overwrite.
+        return
+
+    if not source_path.is_symlink():
+        try:
+            os.link(source_path, destination_path)
+        except FileExistsError:
+            raise
+        except OSError:
+            pass  # Different filesystem, or no hard links (FAT, exFAT).
+        else:
+            os.unlink(source_path)
+            return
+
+    if os.path.lexists(destination_path):
+        raise FileExistsError(f"Destination already exists: {destination_path}")
+    os.rename(source_path, destination_path)
+
+
+def copy_without_overwriting(source_path: Path, destination_path: Path) -> None:
+    """Copy through a temporary file so a partial copy never gets the final name."""
+    temporary_handle, temporary_name = tempfile.mkstemp(
+        prefix=".sdsorter_", suffix=".tmp", dir=str(destination_path.parent)
+    )
+    os.close(temporary_handle)
+    temporary_path = Path(temporary_name)
+    try:
+        shutil.copy2(str(source_path), str(temporary_path))
+        rename_without_overwriting(temporary_path, destination_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.chmod(stat.S_IWUSR | stat.S_IRUSR)
+            temporary_path.unlink()
+
+
+def remove_verified_source_file(source_path: Path, destination_path: Path) -> None:
+    """Delete a source only when a separate, byte-identical copy exists."""
+    if os.path.samefile(source_path, destination_path):
+        return
+    if not files_have_identical_content(source_path, destination_path):
+        raise OSError(f"Copy does not match the source; source kept: {source_path}")
+    source_path.unlink()
+
+
+def move_without_overwriting(source_path: Path, destination_path: Path) -> None:
+    """Move a file, verifying the copy first when crossing filesystems."""
+    try:
+        rename_without_overwriting(source_path, destination_path)
+        return
+    except FileExistsError:
+        raise
+    except OSError as rename_error:
+        if rename_error.errno != errno.EXDEV and getattr(
+            rename_error, "winerror", None
+        ) != WINDOWS_ERROR_NOT_SAME_DEVICE:
+            raise
+
+    copy_without_overwriting(source_path, destination_path)
+    remove_verified_source_file(source_path, destination_path)
+
+
 def run_sort_operation(
     sort_options: SortOperationOptions,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     log_callback: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     scan_progress_callback: Optional[Callable[[int], None]] = None,
-) -> tuple[int, int, bool]:
+) -> SortOperationResults:
     """
-    Sort matching files into YYYY/MM/DD folders.
+    Sort matching files into YYYY/MM/DD folders without overwriting anything.
 
-    Returns:
-        processed_file_count, error_count, was_cancelled
+    A file whose identical copy is already in place counts as already sorted.
+    A different file with the same name is saved as name_1, name_2 and so on.
     """
     if not sort_options.source_directory_path.is_dir():
         raise FileNotFoundError(
             f"Source directory does not exist: {sort_options.source_directory_path}"
         )
 
-    sort_options.destination_directory_path.mkdir(parents=True, exist_ok=True)
+    is_dry_run = sort_options.perform_dry_run_only
+    is_move = sort_options.move_files_instead_of_copying
+    if not is_dry_run:
+        sort_options.destination_directory_path.mkdir(parents=True, exist_ok=True)
 
     total_matching_files = count_matching_source_files(
         sort_options.source_directory_path,
@@ -240,8 +383,9 @@ def run_sort_operation(
         progress_callback=scan_progress_callback,
     )
 
-    processed_file_count = 0
-    encountered_error_count = 0
+    sort_results = SortOperationResults(was_dry_run=is_dry_run)
+    planned_destinations: Optional[dict[str, Path]] = {} if is_dry_run else None
+    log_prefix = "[DRY RUN] " if is_dry_run else ""
 
     def emit_sort_log(log_message: str) -> None:
         if log_callback is not None:
@@ -255,7 +399,8 @@ def run_sort_operation(
     ):
         if cancel_event is not None and cancel_event.is_set():
             emit_sort_log("Sort operation cancelled by user.")
-            return processed_file_count, encountered_error_count, True
+            sort_results.was_cancelled = True
+            return sort_results
 
         try:
             selected_recording_date = choose_recording_date_for_sorting(
@@ -267,50 +412,65 @@ def run_sort_operation(
                 sort_options.destination_directory_path,
                 selected_recording_date,
             )
-            destination_day_directory.mkdir(parents=True, exist_ok=True)
+            if not is_dry_run:
+                destination_day_directory.mkdir(parents=True, exist_ok=True)
 
-            destination_file_path = destination_day_directory / source_file_path.name
+            destination_file_path, is_already_sorted = choose_collision_safe_destination(
+                source_file_path,
+                destination_day_directory,
+                planned_destinations,
+            )
 
-            if sort_options.perform_dry_run_only:
-                action_name = (
-                    "MOVE"
-                    if sort_options.move_files_instead_of_copying
-                    else "COPY"
+            if planned_destinations is not None:
+                planned_destinations.setdefault(
+                    os.path.normcase(str(destination_file_path)), source_file_path
                 )
-
-                if (processed_file_count + 1) % 100 == 0:
-                    emit_sort_log(
-                        f"[DRY RUN] {action_name} preview: {processed_file_count + 1:,}/{total_matching_files:,} files checked..."
-                    )
+            elif is_already_sorted:
+                if is_move:
+                    remove_verified_source_file(source_file_path, destination_file_path)
             else:
-                if sort_options.move_files_instead_of_copying:
-                    shutil.move(str(source_file_path), str(destination_file_path))
+                if is_move:
+                    move_without_overwriting(source_file_path, destination_file_path)
                 else:
-                    shutil.copy2(str(source_file_path), str(destination_file_path))
+                    copy_without_overwriting(source_file_path, destination_file_path)
 
                 if sort_options.mark_destination_files_readonly:
                     apply_readonly_attribute_to_file(destination_file_path)
 
-        except Exception as sort_exception:
-            encountered_error_count += 1
-            error_text = f"ERROR {source_file_path}: {sort_exception}"
-            if sort_options.skip_individual_file_errors:
-                emit_sort_log(error_text)
-            else:
-                raise
+            if is_already_sorted:
+                sort_results.already_sorted_count += 1
+            elif destination_file_path.name != source_file_path.name:
+                sort_results.renamed_count += 1
+                emit_sort_log(
+                    f"{log_prefix}Name already used by a different file: "
+                    f"{source_file_path} -> {destination_file_path.name}"
+                )
 
-        processed_file_count += 1
+        except Exception as sort_exception:
+            sort_results.error_count += 1
+            if not sort_options.skip_individual_file_errors:
+                raise
+            emit_sort_log(f"ERROR {source_file_path}: {sort_exception}")
+
+        sort_results.processed_file_count += 1
+
+        if is_dry_run and sort_results.processed_file_count % 100 == 0:
+            emit_sort_log(
+                f"[DRY RUN] {'MOVE' if is_move else 'COPY'} preview: "
+                f"{sort_results.processed_file_count:,}/{total_matching_files:,} files checked..."
+            )
 
         if progress_callback is not None and (
-            processed_file_count == total_matching_files or processed_file_count % 25 == 0
+            sort_results.processed_file_count == total_matching_files
+            or sort_results.processed_file_count % 25 == 0
         ):
             progress_callback(
-                processed_file_count,
+                sort_results.processed_file_count,
                 total_matching_files,
                 source_file_path.name,
             )
 
-    return processed_file_count, encountered_error_count, False
+    return sort_results
 
 
 # ------------------------------------------------------------
@@ -410,7 +570,7 @@ def extract_recording_datetime_from_filename(recording_filename: str) -> Optiona
     Extract full datetime from an SDS-style recording filename.
 
     Expected format:
-        yyyy-mm-dd_hh-mm-ss.wav
+        yyyy-mm-dd_hh-mm-ss.wav, with an optional _1, _2 collision suffix
     """
     try:
         return datetime.strptime(recording_filename[:19], "%Y-%m-%d_%H-%M-%S")
@@ -451,9 +611,12 @@ def count_wav_files(root_directory: Path) -> int:
 
 def build_daily_activity_heatmap_matrix(
     daily_activity_counts: Counter,
+    selected_year: Optional[int] = None,
 ) -> list[list[int]]:
     """
     Build a 12 x 31 matrix for a GitHub-style day-of-year view.
+
+    Without selected_year, the same calendar day is added up across years.
 
     Rows = months Jan..Dec
     Cols = days 1..31
@@ -462,10 +625,12 @@ def build_daily_activity_heatmap_matrix(
     heatmap_matrix = [[0 for _ in range(31)] for _ in range(12)]
 
     for date_value, activity_count in daily_activity_counts.items():
+        if selected_year is not None and date_value.year != selected_year:
+            continue
         month_index = date_value.month - 1
         day_index = date_value.day - 1
         if 0 <= month_index < 12 and 0 <= day_index < 31:
-            heatmap_matrix[month_index][day_index] = activity_count
+            heatmap_matrix[month_index][day_index] += activity_count
 
     return heatmap_matrix
 
@@ -1311,14 +1476,6 @@ class SDSorterApplication(BaseWindow):
             return label_text
         return label_text[: maximum_length - 3] + "..."
 
-    def _build_daily_activity_heatmap_matrix(
-        self,
-        analysis_results: AnalysisOperationResults,
-    ) -> list[list[int]]:
-        return build_daily_activity_heatmap_matrix(
-            analysis_results.daily_activity_counts
-        )
-
     def _style_matplotlib_axis(self, axis) -> None:
         axis.set_facecolor("#2b2b2b")
         axis.tick_params(colors="white")
@@ -1373,12 +1530,16 @@ class SDSorterApplication(BaseWindow):
     def _plot_daily_activity_heatmap(
         self,
         axis,
-        figure,
         analysis_results: AnalysisOperationResults,
-    ) -> None:
-        heatmap_matrix = self._build_daily_activity_heatmap_matrix(analysis_results)
+        selected_year: Optional[int] = None,
+    ):
+        """Draw the heatmap on a cleared axis and return its image."""
+        heatmap_matrix = build_daily_activity_heatmap_matrix(
+            analysis_results.daily_activity_counts, selected_year
+        )
+        axis.clear()
         heatmap_image = axis.imshow(heatmap_matrix, aspect="auto", interpolation="nearest")
-        axis.set_title("Daily Activity Heatmap")
+        axis.set_title(f"Daily Activity Heatmap ({selected_year or ALL_YEARS_LABEL})")
         axis.set_xlabel("Day of Month")
         axis.set_ylabel("Month")
         axis.set_xticks(range(31))
@@ -1386,7 +1547,7 @@ class SDSorterApplication(BaseWindow):
         axis.set_yticks(range(12))
         axis.set_yticklabels(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])
         self._style_matplotlib_axis(axis)
-        figure.colorbar(heatmap_image, ax=axis, fraction=0.046, pad=0.04)
+        return heatmap_image
 
     def show_analysis_charts(self) -> None:
         if self.latest_analysis_results is None:
@@ -1461,13 +1622,28 @@ class SDSorterApplication(BaseWindow):
             chart_axes[3][0],
             self.latest_analysis_results,
         )
-        self._plot_daily_activity_heatmap(
-            chart_axes[3][1],
-            dashboard_figure,
-            self.latest_analysis_results,
+        # Keep these results even if a new analysis starts while the window is open.
+        charted_results = self.latest_analysis_results
+        heatmap_axis = chart_axes[3][1]
+        heatmap_colorbar = dashboard_figure.colorbar(
+            self._plot_daily_activity_heatmap(heatmap_axis, charted_results),
+            ax=heatmap_axis,
+            fraction=0.046,
+            pad=0.04,
         )
 
         dashboard_figure.tight_layout()
+
+        def change_heatmap_year(selected_label: str) -> None:
+            selected_year = (
+                None if selected_label == ALL_YEARS_LABEL else int(selected_label)
+            )
+            heatmap_colorbar.update_normal(
+                self._plot_daily_activity_heatmap(
+                    heatmap_axis, charted_results, selected_year
+                )
+            )
+            chart_canvas.draw_idle()
 
         def save_chart_dashboard_to_png() -> None:
             save_path = filedialog.asksaveasfilename(
@@ -1507,6 +1683,30 @@ class SDSorterApplication(BaseWindow):
             chart_close_button.grid(row=0, column=1, padx=(0, 10), pady=0, sticky="w")
         else:
             chart_close_button.pack(side="left", padx=(0, 10))
+
+        heatmap_year_label = AppLabel(chart_toolbar_frame, text="Heatmap year")
+        heatmap_year_widget = self._create_option_widget(
+            chart_toolbar_frame,
+            [ALL_YEARS_LABEL]
+            + [
+                str(year)
+                for year in sorted(
+                    {day.year for day in charted_results.daily_activity_counts}
+                )
+            ],
+            ALL_YEARS_LABEL,
+        )
+        if USING_CUSTOMTKINTER:
+            heatmap_year_widget.configure(command=change_heatmap_year)
+            heatmap_year_label.grid(row=0, column=2, padx=(10, 6), sticky="w")
+            heatmap_year_widget.grid(row=0, column=3, sticky="w")
+        else:
+            heatmap_year_widget.bind(
+                "<<ComboboxSelected>>",
+                lambda _event: change_heatmap_year(heatmap_year_widget.get()),
+            )
+            heatmap_year_label.pack(side="left", padx=(10, 6))
+            heatmap_year_widget.pack(side="left")
 
         chart_canvas = FigureCanvasTkAgg(dashboard_figure, master=chart_window)
         chart_canvas.draw()
@@ -1629,20 +1829,14 @@ class SDSorterApplication(BaseWindow):
 
         def sort_worker() -> None:
             try:
-                (
-                    processed_count,
-                    error_count,
-                    was_cancelled,
-                ) = run_sort_operation(
+                sort_results = run_sort_operation(
                     sort_options,
                     progress_callback=queue_progress_reporter,
                     log_callback=queue_logger,
                     cancel_event=self.sort_cancel_event,
                     scan_progress_callback=queue_scan_reporter,
                 )
-                self.gui_message_queue.put(
-                    ("sort_done", processed_count, error_count, was_cancelled)
-                )
+                self.gui_message_queue.put(("sort_done", sort_results))
             except Exception as sort_exception:
                 self.gui_message_queue.put(
                     ("sort_error", str(sort_exception), traceback.format_exc())
@@ -1935,35 +2129,31 @@ class SDSorterApplication(BaseWindow):
                         )
 
                 elif message_type == "sort_done":
-                    (
-                        _,
-                        processed_count,
-                        error_count,
-                        was_cancelled,
-                    ) = queued_message
+                    _, sort_results = queued_message
+                    counts_text = sort_results.describe_counts()
 
                     self.sort_job_is_running = False
                     self.sort_job_started_at = None
                     self.sort_start_button.configure(state="normal")
                     self.sort_cancel_button.configure(state="disabled")
 
-                    if was_cancelled:
+                    if sort_results.was_cancelled:
                         self.sort_progress_percent_label.configure(text="—")
                         self.sort_current_item_label.configure(
-                            text=f"Cancelled · {processed_count:,} files · {error_count} errors"
+                            text=f"Cancelled · {counts_text}"
                         )
                         self._append_line_to_text_widget(
                             self.sort_log_text_widget,
-                            f"Cancelled after {processed_count} files with {error_count} error(s).",
+                            f"Cancelled. {counts_text}",
                         )
                     else:
                         self.sort_progress_percent_label.configure(text="100.0%")
                         self.sort_current_item_label.configure(
-                            text=f"Done · {processed_count:,} files · {error_count} errors"
+                            text=f"Done · {counts_text}"
                         )
                         self._append_line_to_text_widget(
                             self.sort_log_text_widget,
-                            f"Completed. Processed {processed_count} files with {error_count} error(s).",
+                            f"{'Dry run complete' if sort_results.was_dry_run else 'Completed'}. {counts_text}",
                         )
 
                 elif message_type == "sort_error":
