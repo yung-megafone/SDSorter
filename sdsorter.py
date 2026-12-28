@@ -1706,21 +1706,22 @@ class SDSorterApplication(BaseWindow):
             messagebox.showinfo("Sorter busy", "A sort job is already running.")
             return
 
-        source_directory_path = Path(
-            self.sort_source_directory_entry.get().strip().strip('"')
-        )
-        destination_directory_path = Path(
+        source_directory_text = self.sort_source_directory_entry.get().strip().strip('"')
+        destination_directory_text = (
             self.sort_destination_directory_entry.get().strip().strip('"')
         )
+        # Path("") is the current folder, so empty fields are checked as text.
+        source_directory_path = Path(source_directory_text)
+        destination_directory_path = Path(destination_directory_text)
 
-        if not source_directory_path.is_dir():
+        if not source_directory_text or not source_directory_path.is_dir():
             messagebox.showerror(
                 "Invalid source",
                 "Please select a valid source folder.",
             )
             return
 
-        if not str(destination_directory_path):
+        if not destination_directory_text:
             messagebox.showerror(
                 "Invalid destination",
                 "Please select a destination folder.",
@@ -1796,7 +1797,7 @@ class SDSorterApplication(BaseWindow):
             return
 
         analysis_root_directory = self.analysis_root_directory_entry.get().strip().strip('"')
-        if not Path(analysis_root_directory).is_dir():
+        if not analysis_root_directory or not Path(analysis_root_directory).is_dir():
             messagebox.showerror(
                 "Invalid folder",
                 "Please select a valid audio folder.",
