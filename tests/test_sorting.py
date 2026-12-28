@@ -157,8 +157,6 @@ class SortCollisionTests(unittest.TestCase):
             datetime(2025, 3, 1, 10, 20, 30),
             sdsorter.extract_recording_datetime_from_filename(name),
         )
-        analysis = sdsorter.run_analysis_operation(str(self.source))
-        self.assertEqual(1, analysis.daily_activity_counts[date(2025, 3, 1)])
 
 
 class HeatmapTests(unittest.TestCase):

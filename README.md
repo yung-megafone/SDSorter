@@ -58,6 +58,9 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
 
 ### Analysis Mode
 - Scan datasets without modifying files
+- Remembers what it has read, so later scans only read new or changed files
+- Counts a recording once, even if copies exist in several folders
+- Reads talkgroup IDs and radio IDs, in decimal or hex
 - Generate insights:
   - File counts
   - Time distribution
@@ -107,6 +110,31 @@ There is currently no command-line mode.
 
 ---
 
+## Where data is stored
+
+The index, settings and error log are kept in:
+
+| Version | Folder |
+| --- | --- |
+| Windows installer | `%LOCALAPPDATA%\SDSorter` |
+| Windows portable | Beside `SDSorter.exe` |
+| Linux | `~/.local/share/SDSorter` |
+| macOS | `~/Library/Application Support/SDSorter` |
+
+Set `SDSORTER_DATA_DIR` to use another folder. Settings from older versions are imported automatically. The index holds only metadata, never audio; deleting it loses the history of recordings whose files are gone.
+
+---
+
+## Tests
+
+```bash
+python -m unittest
+```
+
+To include the real-recording test, set `SDSORTER_FIXTURES` to the `wavparse/fixtures` folder of a [Bearcatter](https://github.com/Bearcatter/bearcatter) clone.
+
+---
+
 ## Who is this for?
 
 * SDS100/200 users overwhelmed with recordings
@@ -121,7 +149,6 @@ There is currently no command-line mode.
 ## Roadmap
 
 * Channel / department-aware sorting
-* SQLite indexing
 * Config profiles
 * Improved UI scaling + polish
 

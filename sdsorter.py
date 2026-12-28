@@ -5,7 +5,7 @@ SDSorter GUI v0.4.2
 
 Desktop utility for:
 - Sorting Uniden SDS100-style scanner recordings into YYYY/MM/DD folders
-- Analyzing RIFF INFO metadata stored in WAV headers
+- Indexing the metadata stored in WAV headers
 - Exporting summary reports to CSV
 
 Design goals:
@@ -24,23 +24,25 @@ from __future__ import annotations
 import csv
 import errno
 import filecmp
+import functools
 import json
 import os
 import queue
 import re
 import shutil
 import stat
-import struct
 import sys
 import tempfile
 import threading
 import time
 import traceback
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+import sdsorter_index
 
 try:
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -70,6 +72,7 @@ APP_SUBTITLE = "Scanner sorting and RIFF metadata analysis"
 
 APPLICATION_SETTINGS_FILENAME = "sdsorter_settings.json"
 APPLICATION_ERROR_LOG_FILENAME = "sdsorter_errors.log"
+DATA_DIRECTORY_ENVIRONMENT_VARIABLE = "SDSORTER_DATA_DIR"
 
 WINDOWS_ERROR_NOT_SAME_DEVICE = 17
 ALL_YEARS_LABEL = "All years"
@@ -128,6 +131,15 @@ class AnalysisOperationResults:
     source_field_counts: Counter
     unit_identifier_counts: Counter
     daily_activity_counts: Counter
+    unique_recordings: int = 0
+    new_recordings: int = 0
+    newly_missing_files: int = 0
+    talkgroup_counts: Counter = field(default_factory=Counter)
+    # (system, TGID or frequency, channel name, count)
+    talkgroup_rows: list[tuple[str, str, str, int]] = field(default_factory=list)
+    # (system, UID, name, count)
+    radio_rows: list[tuple[str, str, str, int]] = field(default_factory=list)
+    skipped_files: list[tuple[str, str]] = field(default_factory=list)
 
 
 # ------------------------------------------------------------
@@ -474,96 +486,8 @@ def run_sort_operation(
 
 
 # ------------------------------------------------------------
-# RIFF INFO metadata backend
+# Analysis backend
 # ------------------------------------------------------------
-
-def clean_riff_info_text(raw_riff_value_bytes: bytes) -> str:
-    """
-    Clean a RIFF INFO value.
-
-    RIFF INFO values are often null-padded.
-    Keep bytes only up to the first null terminator and normalize whitespace.
-    """
-    value_before_first_null = raw_riff_value_bytes.split(b"\x00", 1)[0]
-    decoded_text = value_before_first_null.decode("utf-8", errors="replace").strip()
-    return " ".join(decoded_text.split())
-
-
-def read_riff_info_metadata(wav_file_path: str) -> dict[str, str]:
-    """
-    Read RIFF INFO metadata from a WAV file without loading the audio payload.
-
-    Only the RIFF header and chunk headers are scanned until LIST/INFO data
-    is found and parsed.
-    """
-    extracted_info_fields: dict[str, str] = {}
-
-    with open(wav_file_path, "rb") as wav_file_handle:
-        riff_header = wav_file_handle.read(12)
-        if len(riff_header) < 12:
-            return extracted_info_fields
-        if riff_header[:4] != b"RIFF" or riff_header[8:12] != b"WAVE":
-            return extracted_info_fields
-
-        while True:
-            chunk_header = wav_file_handle.read(8)
-            if len(chunk_header) < 8:
-                break
-
-            chunk_identifier = chunk_header[:4]
-            chunk_size = struct.unpack("<I", chunk_header[4:8])[0]
-
-            if chunk_identifier == b"LIST":
-                list_type = wav_file_handle.read(4)
-                if len(list_type) < 4:
-                    break
-
-                bytes_remaining_in_list = chunk_size - 4
-
-                if list_type == b"INFO":
-                    info_chunk_end_position = (
-                        wav_file_handle.tell() + bytes_remaining_in_list
-                    )
-
-                    while wav_file_handle.tell() + 8 <= info_chunk_end_position:
-                        info_subchunk_header = wav_file_handle.read(8)
-                        if len(info_subchunk_header) < 8:
-                            break
-
-                        info_key_bytes = info_subchunk_header[:4]
-                        info_value_size = struct.unpack(
-                            "<I", info_subchunk_header[4:8]
-                        )[0]
-
-                        info_value_bytes = wav_file_handle.read(info_value_size)
-                        if len(info_value_bytes) < info_value_size:
-                            break
-
-                        info_key_name = info_key_bytes.decode(errors="replace")
-                        cleaned_info_value = clean_riff_info_text(info_value_bytes)
-                        extracted_info_fields[info_key_name] = cleaned_info_value
-
-                        # RIFF chunks are word-aligned.
-                        if info_value_size % 2 == 1:
-                            wav_file_handle.seek(1, 1)
-
-                    # Jump to the end of the INFO list if inner loop stopped early.
-                    if wav_file_handle.tell() < info_chunk_end_position:
-                        wav_file_handle.seek(
-                            info_chunk_end_position - wav_file_handle.tell(),
-                            1,
-                        )
-                else:
-                    wav_file_handle.seek(bytes_remaining_in_list, 1)
-            else:
-                wav_file_handle.seek(chunk_size, 1)
-
-            # Top-level chunks are also word-aligned.
-            if chunk_size % 2 == 1:
-                wav_file_handle.seek(1, 1)
-
-    return extracted_info_fields
-
 
 def extract_recording_datetime_from_filename(recording_filename: str) -> Optional[datetime]:
     """
@@ -576,37 +500,6 @@ def extract_recording_datetime_from_filename(recording_filename: str) -> Optiona
         return datetime.strptime(recording_filename[:19], "%Y-%m-%d_%H-%M-%S")
     except ValueError:
         return None
-
-
-def extract_hour_from_recording_filename(recording_filename: str) -> Optional[int]:
-    parsed_datetime = extract_recording_datetime_from_filename(recording_filename)
-    if parsed_datetime is None:
-        return None
-    return parsed_datetime.hour
-
-
-def increment_counter_if_value_is_meaningful(
-    target_counter: Counter,
-    candidate_value: str,
-) -> None:
-    """Only count non-empty, non-placeholder values."""
-    if candidate_value and candidate_value != "Unknown":
-        target_counter[candidate_value] += 1
-
-
-def iter_wav_file_paths(root_directory: Path) -> Iterable[Path]:
-    """Yield WAV files recursively without preloading them into memory."""
-    for candidate_path in root_directory.rglob("*"):
-        if candidate_path.is_file() and candidate_path.suffix.lower() == ".wav":
-            yield candidate_path
-
-
-def count_wav_files(root_directory: Path) -> int:
-    """Count WAV files recursively for progress reporting."""
-    wav_file_count = 0
-    for _ in iter_wav_file_paths(root_directory):
-        wav_file_count += 1
-    return wav_file_count
 
 
 def build_daily_activity_heatmap_matrix(
@@ -635,130 +528,86 @@ def build_daily_activity_heatmap_matrix(
     return heatmap_matrix
 
 
+def format_identity_label(identifier: str, name: str, system: str) -> str:
+    """Label a talkgroup or radio, e.g. '9000 Dispatch [County]'."""
+    return " ".join(
+        part for part in (identifier, name, f"[{system}]" if system else "") if part
+    )
+
+
 def run_analysis_operation(
     analysis_root_directory: str,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     log_callback: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    scan_progress_callback: Optional[Callable[[int], None]] = None,
+    index_database_path: Optional[Path] = None,
 ) -> AnalysisOperationResults:
     """
-    Analyze WAV files beneath a directory by reading RIFF INFO fields.
+    Bring the index up to date for a folder, then summarize that folder.
 
-    Relevant RIFF INFO fields:
-        INAM -> channel/title
-        IGNR -> region
-        IART -> system
-        ICMT -> comment/group
-        ISRC -> source/NAC
-        ITCH -> unit identifier
+    Several files holding the same recording count once in every total except
+    the file counts.
     """
-    analysis_root_path = Path(analysis_root_directory)
-    if not analysis_root_path.is_dir():
-        raise FileNotFoundError(
-            f"Analysis root directory does not exist: {analysis_root_directory}"
-        )
+    if index_database_path is None:
+        index_database_path = get_application_index_file_path()
 
-    total_wav_file_count = count_wav_files(analysis_root_path)
+    scan_results = sdsorter_index.scan_folder(
+        index_database_path,
+        analysis_root_directory,
+        progress_callback=progress_callback,
+        log_callback=log_callback,
+        cancel_event=cancel_event,
+        count_callback=scan_progress_callback,
+    )
+    if scan_results.was_cancelled:
+        raise RuntimeError("Analysis cancelled by user.")
 
-    channel_name_counter = Counter()
-    region_name_counter = Counter()
-    system_name_counter = Counter()
-    hourly_activity_counter = Counter()
-    comment_field_counter = Counter()
-    source_field_counter = Counter()
-    unit_identifier_counter = Counter()
-    daily_activity_counter = Counter()
-
-    successful_parse_count = 0
-    skipped_or_failed_count = 0
-
-    def emit_analysis_log(log_message: str) -> None:
-        if log_callback is not None:
-            log_callback(log_message)
-
-    for wav_file_index, wav_file_path in enumerate(
-        iter_wav_file_paths(analysis_root_path), start=1
-    ):
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Analysis cancelled by user.")
-
-        extracted_recording_datetime = extract_recording_datetime_from_filename(
-            wav_file_path.name
-        )
-        if extracted_recording_datetime is None:
-            skipped_or_failed_count += 1
-            if progress_callback is not None:
-                progress_callback(
-                    wav_file_index,
-                    total_wav_file_count,
-                    wav_file_path.name,
-                )
-            continue
-
-        extracted_hour = extracted_recording_datetime.hour
-        extracted_date = extracted_recording_datetime.date()
-
-        hourly_activity_counter[extracted_hour] += 1
-        daily_activity_counter[extracted_date] += 1
-
-        try:
-            riff_info_fields = read_riff_info_metadata(str(wav_file_path))
-
-            channel_name = riff_info_fields.get("INAM", "Unknown") or "Unknown"
-            region_name = riff_info_fields.get("IGNR", "Unknown") or "Unknown"
-            system_name = riff_info_fields.get("IART", "Unknown") or "Unknown"
-            comment_field_value = riff_info_fields.get("ICMT", "Unknown") or "Unknown"
-            source_field_value = riff_info_fields.get("ISRC", "Unknown") or "Unknown"
-            unit_identifier_value = riff_info_fields.get("ITCH", "Unknown") or "Unknown"
-
-            increment_counter_if_value_is_meaningful(
-                channel_name_counter, channel_name
-            )
-            increment_counter_if_value_is_meaningful(
-                region_name_counter, region_name
-            )
-            increment_counter_if_value_is_meaningful(
-                system_name_counter, system_name
-            )
-            increment_counter_if_value_is_meaningful(
-                comment_field_counter, comment_field_value
-            )
-            increment_counter_if_value_is_meaningful(
-                source_field_counter, source_field_value
-            )
-            increment_counter_if_value_is_meaningful(
-                unit_identifier_counter, unit_identifier_value
-            )
-
-            successful_parse_count += 1
-
-        except Exception as analysis_exception:
-            skipped_or_failed_count += 1
-            emit_analysis_log(f"SKIP {wav_file_path}: {analysis_exception}")
-
-        if progress_callback is not None and (
-            wav_file_index == total_wav_file_count or wav_file_index % 25 == 0
-        ):
-            progress_callback(
-                wav_file_index,
-                total_wav_file_count,
-                wav_file_path.name,
-            )
+    summary = sdsorter_index.summarize_folder(
+        index_database_path, analysis_root_directory
+    )
+    skipped_file_count = len(scan_results.skipped_files)
 
     return AnalysisOperationResults(
         analyzed_root_directory=analysis_root_directory,
-        total_wav_files_found=total_wav_file_count,
-        successfully_parsed_wav_files=successful_parse_count,
-        skipped_or_failed_wav_files=skipped_or_failed_count,
-        channel_name_counts=channel_name_counter,
-        region_name_counts=region_name_counter,
-        system_name_counts=system_name_counter,
-        hourly_activity_counts=hourly_activity_counter,
-        comment_field_counts=comment_field_counter,
-        source_field_counts=source_field_counter,
-        unit_identifier_counts=unit_identifier_counter,
-        daily_activity_counts=daily_activity_counter,
+        total_wav_files_found=scan_results.files_found,
+        successfully_parsed_wav_files=scan_results.files_found - skipped_file_count,
+        skipped_or_failed_wav_files=skipped_file_count,
+        channel_name_counts=summary.channels,
+        region_name_counts=summary.departments,
+        system_name_counts=summary.systems,
+        hourly_activity_counts=summary.hours,
+        comment_field_counts=summary.comments,
+        source_field_counts=summary.tones,
+        unit_identifier_counts=Counter(
+            {
+                format_identity_label(uid, name, system): count
+                for system, uid, name, count in summary.radios
+            }
+        ),
+        daily_activity_counts=summary.days,
+        unique_recordings=summary.recordings,
+        new_recordings=scan_results.new_recordings,
+        newly_missing_files=scan_results.newly_missing_files,
+        talkgroup_counts=Counter(
+            {
+                format_identity_label(talkgroup, name, system): count
+                for system, talkgroup, name, count in summary.talkgroups
+            }
+        ),
+        talkgroup_rows=summary.talkgroups,
+        radio_rows=summary.radios,
+        skipped_files=scan_results.skipped_files,
     )
+
+
+def write_rows_to_csv_file(
+    output_file_path: str, column_headers: list[str], rows: Iterable[tuple]
+) -> None:
+    with open(output_file_path, "w", newline="", encoding="utf-8") as csv_file_handle:
+        csv_writer = csv.writer(csv_file_handle)
+        csv_writer.writerow(column_headers)
+        csv_writer.writerows(rows)
 
 
 def write_counter_to_csv_file(
@@ -789,12 +638,24 @@ def export_analysis_results_to_csv_files(
         "systems.csv": ("System", analysis_results.system_name_counts),
         "comments.csv": ("Comment", analysis_results.comment_field_counts),
         "sources.csv": ("Source", analysis_results.source_field_counts),
-        "uids.csv": ("UID", analysis_results.unit_identifier_counts),
     }
 
     for export_filename, (column_header, counter_values) in export_mapping.items():
         export_path = os.path.join(export_output_directory, export_filename)
         write_counter_to_csv_file(export_path, column_header, counter_values)
+        written_export_paths.append(export_path)
+
+    for export_filename, column_headers, rows in (
+        (
+            "talkgroups.csv",
+            ["System", "TGID or frequency", "Channel", "Count"],
+            analysis_results.talkgroup_rows,
+        ),
+        ("uids.csv", ["System", "UID", "Name", "Count"], analysis_results.radio_rows),
+        ("skipped_files.csv", ["File", "Reason"], analysis_results.skipped_files),
+    ):
+        export_path = os.path.join(export_output_directory, export_filename)
+        write_rows_to_csv_file(export_path, column_headers, rows)
         written_export_paths.append(export_path)
 
     hourly_export_path = os.path.join(export_output_directory, "hourly_activity.csv")
@@ -824,6 +685,7 @@ def export_analysis_results_to_csv_files(
         summary_handle.write(
             f"Successfully parsed: {analysis_results.successfully_parsed_wav_files}\n"
         )
+        summary_handle.write(f"Unique recordings: {analysis_results.unique_recordings}\n")
         summary_handle.write(
             f"Skipped / failed: {analysis_results.skipped_or_failed_wav_files}\n"
         )
@@ -837,11 +699,13 @@ def export_analysis_results_to_csv_files(
                 "total_wav_files_found": analysis_results.total_wav_files_found,
                 "successfully_parsed_wav_files": analysis_results.successfully_parsed_wav_files,
                 "skipped_or_failed_wav_files": analysis_results.skipped_or_failed_wav_files,
+                "unique_recordings": analysis_results.unique_recordings,
                 "channels": dict(analysis_results.channel_name_counts),
                 "regions": dict(analysis_results.region_name_counts),
                 "systems": dict(analysis_results.system_name_counts),
                 "comments": dict(analysis_results.comment_field_counts),
                 "sources": dict(analysis_results.source_field_counts),
+                "talkgroups": dict(analysis_results.talkgroup_counts),
                 "unit_identifiers": dict(analysis_results.unit_identifier_counts),
                 "hourly_activity": {str(hour): analysis_results.hourly_activity_counts[hour] for hour in range(24)},
                 "daily_activity": {date_value.isoformat(): count for date_value, count in sorted(analysis_results.daily_activity_counts.items())},
@@ -887,7 +751,7 @@ def build_about_dialog_text() -> str:
             "",
             "Capabilities:",
             "  - Sort recordings into YYYY/MM/DD folders",
-            "  - Analyze RIFF INFO metadata from WAV files",
+            "  - Index and analyze metadata from WAV files",
             "  - Export CSV and JSON reports",
             "  - Background job threading with cancel support",
             "  - Chart dashboard and day-of-year activity heatmap",
@@ -899,11 +763,58 @@ def build_about_dialog_text() -> str:
 # Application settings and diagnostics helpers
 # ------------------------------------------------------------
 
-def get_application_storage_directory() -> Path:
-    """Return the directory used for settings and logs."""
+def get_program_directory() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def get_user_data_directory() -> Path:
+    """Return this user's application data folder for SDSorter."""
+    if sys.platform == "win32":
+        base_directory = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    elif sys.platform == "darwin":
+        base_directory = Path.home() / "Library" / "Application Support"
+    else:
+        base_directory = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(base_directory) / APP_NAME
+
+
+def is_portable_build() -> bool:
+    """
+    Tell the portable build from an installed copy.
+
+    Both use the same executable. The installer leaves its uninstaller beside
+    it, and an installed copy usually cannot write to its own folder.
+    """
+    if not getattr(sys, "frozen", False):
+        return False
+    program_directory = get_program_directory()
+    if any(program_directory.glob("unins*.exe")):
+        return False
+    try:
+        with tempfile.TemporaryFile(dir=str(program_directory)):
+            return True
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=None)
+def get_application_storage_directory() -> Path:
+    """Return the folder for the index, settings and logs, creating it if needed."""
+    override_directory = os.environ.get(DATA_DIRECTORY_ENVIRONMENT_VARIABLE)
+    if override_directory:
+        storage_directory = Path(override_directory)
+    elif is_portable_build():
+        storage_directory = get_program_directory()
+    else:
+        storage_directory = get_user_data_directory()
+    storage_directory.mkdir(parents=True, exist_ok=True)
+    return storage_directory
+
+
+def get_application_index_file_path() -> Path:
+    return get_application_storage_directory() / sdsorter_index.INDEX_FILENAME
 
 
 def get_application_settings_file_path() -> Path:
@@ -915,16 +826,19 @@ def get_application_error_log_file_path() -> Path:
 
 
 def load_application_settings() -> dict:
-    settings_file_path = get_application_settings_file_path()
-    if not settings_file_path.exists():
-        return {}
-
-    try:
-        with open(settings_file_path, "r", encoding="utf-8") as settings_file_handle:
-            loaded_settings = json.load(settings_file_handle)
-            return loaded_settings if isinstance(loaded_settings, dict) else {}
-    except Exception:
-        return {}
+    """Load settings, importing the file older versions kept beside the program."""
+    for settings_file_path in (
+        get_application_settings_file_path(),
+        get_program_directory() / APPLICATION_SETTINGS_FILENAME,
+    ):
+        try:
+            with open(settings_file_path, "r", encoding="utf-8") as settings_file_handle:
+                loaded_settings = json.load(settings_file_handle)
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded_settings, dict):
+            return loaded_settings
+    return {}
 
 
 def save_application_settings(settings_values: dict) -> None:
@@ -1602,8 +1516,8 @@ class SDSorterApplication(BaseWindow):
         )
         self._plot_counter_barh(
             chart_axes[1][1],
-            "Top Comments / Groups",
-            self.latest_analysis_results.comment_field_counts,
+            "Top Talkgroups",
+            self.latest_analysis_results.talkgroup_counts,
             top_n=10,
         )
         self._plot_counter_barh(
@@ -1888,6 +1802,10 @@ class SDSorterApplication(BaseWindow):
             self.gui_message_queue,
             "analysis",
         )
+        queue_scan_reporter = JobMessageQueueScanReporter(
+            self.gui_message_queue,
+            "analysis",
+        )
 
         def analysis_worker() -> None:
             try:
@@ -1896,6 +1814,7 @@ class SDSorterApplication(BaseWindow):
                     progress_callback=queue_progress_reporter,
                     log_callback=queue_logger,
                     cancel_event=self.analysis_cancel_event,
+                    scan_progress_callback=queue_scan_reporter,
                 )
                 self.gui_message_queue.put(("analysis_done", analysis_results))
             except Exception as analysis_exception:
@@ -1964,6 +1883,36 @@ class SDSorterApplication(BaseWindow):
             self.analysis_results_text_widget,
             f"Skipped / failed: {analysis_results.skipped_or_failed_wav_files}",
         )
+        for file_path, skip_reason in analysis_results.skipped_files[:20]:
+            self._append_line_to_text_widget(
+                self.analysis_results_text_widget,
+                f"  {file_path}: {skip_reason}",
+            )
+        if len(analysis_results.skipped_files) > 20:
+            self._append_line_to_text_widget(
+                self.analysis_results_text_widget,
+                "  Export CSV lists every skipped file.",
+            )
+        for count_label, count_value in (
+            ("Unique recordings", analysis_results.unique_recordings),
+            ("New since last scan", analysis_results.new_recordings),
+            ("Files newly missing", analysis_results.newly_missing_files),
+        ):
+            self._append_line_to_text_widget(
+                self.analysis_results_text_widget,
+                f"{count_label}: {count_value}",
+            )
+        self._append_line_to_text_widget(self.analysis_results_text_widget, "")
+
+        self._append_line_to_text_widget(
+            self.analysis_results_text_widget,
+            "=== Top Talkgroups ===",
+        )
+        for talkgroup_label, count in analysis_results.talkgroup_counts.most_common(25):
+            self._append_line_to_text_widget(
+                self.analysis_results_text_widget,
+                f"{talkgroup_label}: {count}",
+            )
         self._append_line_to_text_widget(self.analysis_results_text_widget, "")
 
         self._append_line_to_text_widget(
@@ -2082,6 +2031,10 @@ class SDSorterApplication(BaseWindow):
                         self.sort_progress_percent_label.configure(text="0.0%")
                         self.sort_current_item_label.configure(
                             text=f"Scanning database... ({files_found:,} found)"
+                        )
+                    elif target_name == "analysis":
+                        self.analysis_current_item_label.configure(
+                            text=f"Counting files... ({files_found:,} found)"
                         )
 
                 elif message_type == "progress":
