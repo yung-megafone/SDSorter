@@ -1,0 +1,7 @@
+SDSorter
+Copyright 2025-2026 yung-megafone
+https://github.com/yung-megafone/SDSorter
+
+The offsets used to read Uniden scanner metadata are based on wavparse, part of
+Bearcatter (https://github.com/Bearcatter/bearcatter), MIT License,
+Copyright (c) 2020 Rob Baruch.
