@@ -42,6 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+import sdsorter_explorer
 import sdsorter_index
 
 try:
@@ -752,6 +753,7 @@ def build_about_dialog_text() -> str:
             "Capabilities:",
             "  - Sort recordings into YYYY/MM/DD folders",
             "  - Index and analyze metadata from WAV files",
+            "  - Explore talkgroups, radios and their recordings",
             "  - Export CSV and JSON reports",
             "  - Background job threading with cancel support",
             "  - Chart dashboard and day-of-year activity heatmap",
@@ -951,7 +953,7 @@ class SDSorterApplication(BaseWindow):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME} {APP_VERSION}")
-        self.geometry("1040x760")
+        self.geometry("1280x800")
 
         self.gui_message_queue: queue.Queue = queue.Queue()
 
@@ -995,6 +997,7 @@ class SDSorterApplication(BaseWindow):
 
             self.sort_tab = self.main_tab_view.add("Sort")
             self.analysis_tab = self.main_tab_view.add("Analyze")
+            self.explorer_tab = self.main_tab_view.add("Explore")
 
             self.footer_about_button = AppButton(
                 self,
@@ -1013,9 +1016,11 @@ class SDSorterApplication(BaseWindow):
 
             self.sort_tab = AppFrame(self.main_tab_view)
             self.analysis_tab = AppFrame(self.main_tab_view)
+            self.explorer_tab = AppFrame(self.main_tab_view)
 
             self.main_tab_view.add(self.sort_tab, text="Sort")
             self.main_tab_view.add(self.analysis_tab, text="Analyze")
+            self.main_tab_view.add(self.explorer_tab, text="Explore")
 
             self.footer_about_button = AppButton(
                 self,
@@ -1026,6 +1031,13 @@ class SDSorterApplication(BaseWindow):
 
         self._build_sort_tab()
         self._build_analysis_tab()
+
+        self.explorer_panel = sdsorter_explorer.ExplorerPanel(
+            self.explorer_tab,
+            get_application_index_file_path(),
+            use_dark_mode=USING_CUSTOMTKINTER,
+        )
+        self.explorer_panel.pack(fill="both", expand=True)
 
     def _build_sort_tab(self) -> None:
         parent_frame = self.sort_tab
@@ -1677,6 +1689,7 @@ class SDSorterApplication(BaseWindow):
 
     def _handle_application_close(self) -> None:
         self._persist_current_widget_settings()
+        self.explorer_panel.close()
         self.destroy()
 
     # -------------------------
@@ -2144,6 +2157,7 @@ class SDSorterApplication(BaseWindow):
 
                     self._clear_text_widget(self.analysis_results_text_widget)
                     self._render_analysis_results(analysis_results)
+                    self.explorer_panel.refresh()
 
                 elif message_type == "analysis_error":
                     _, error_text, traceback_text = queued_message

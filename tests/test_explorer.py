@@ -1,0 +1,164 @@
+import csv
+import time
+import tkinter as tk
+import unittest
+from unittest import mock
+
+import sdsorter_explorer as explorer
+from sdsorter_queries import Subject
+from tests.test_index import TemporaryFolderTestCase
+from tests.wav_builder import write_wav
+
+FIRE = Subject("talkgroup", "County", "100")
+POLICE = Subject("talkgroup", "County", "200")
+RADIO = Subject("radio", "County", "1")
+
+
+class FormattingTests(unittest.TestCase):
+    def test_durations(self):
+        for seconds, expected in (
+            (None, ""), (2.26, "2.3 s"), (59.99, "60.0 s"), (125, "2 min 05 s"),
+            (3 * 3600 + 60, "3 h 01 min"),
+        ):
+            self.assertEqual(expected, explorer.format_duration(seconds))
+
+    def test_identifiers_sort_by_value(self):
+        subjects = [Subject("radio", "", text) for text in ("Car", "100", "9", "02-063")]
+        ordered = sorted(subjects, key=explorer.identifier_sort_key)
+        self.assertEqual(["9", "100", "02-063", "Car"], [s.identifier for s in ordered])
+
+
+class ExplorerPanelTests(TemporaryFolderTestCase):
+    use_dark_mode = False
+
+    def setUp(self):
+        super().setUp()
+        try:
+            self.window = tk.Tk()
+        except tk.TclError as display_error:
+            self.skipTest(f"No display: {display_error}")
+        self.addCleanup(self.window.destroy)
+        self.window.geometry("1200x700")
+        for minute in range(3):
+            write_wav(self.audio, f"2025-03-01_10-{minute:02d}-00.wav", channel="Fire")
+        write_wav(self.audio, "2025-03-02_10-00-00.wav", channel="Police", tgid="TGID:200",
+                  department="Law")
+        self.scan()
+        self.panel = explorer.ExplorerPanel(self.window, self.database, self.use_dark_mode)
+        self.addCleanup(self.panel.close)
+        self.panel.pack(fill="both", expand=True)
+        self.panel.refresh()
+        self.wait_for(lambda: len(self.panel.list_table.rows) == 2)
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "The Explorer did not update in time")
+            self.window.update()
+            time.sleep(0.005)
+        self.window.update()
+
+    def open(self, subject):
+        self.panel.open_subject(subject)
+        self.wait_for_subject(subject)
+
+    def wait_for_subject(self, subject):
+        self.wait_for(lambda: self.panel.details and self.panel.details.subject == subject)
+
+    def test_opening_linked_items_and_going_back(self):
+        panel = self.panel
+        self.open(FIRE)
+        self.assertIn("Fire  100", panel.title_label.cget("text"))
+        self.assertIn("1 of 2 covered days", panel.summary_label.cget("text"))
+        related = panel.related_tables["talkgroup"]
+        related.tree.selection_set("0")
+        related._open_selected()
+        self.wait_for_subject(RADIO)
+        self.assertEqual([FIRE, POLICE], [
+            row.subject for row in panel.related_tables["radio"].rows])
+        self.open(POLICE)
+        panel.back_button.invoke()
+        self.wait_for_subject(RADIO)
+        panel.back_button.invoke()
+        self.wait_for_subject(FIRE)
+        self.assertTrue(panel.back_button.instate(["disabled"]))
+        panel.forward_button.invoke()
+        self.wait_for_subject(RADIO)
+        self.open(FIRE)  # Opening something new drops the forward history.
+        self.assertTrue(panel.forward_button.instate(["disabled"]))
+
+    def test_filters_and_reset(self):
+        panel = self.panel
+        self.open(RADIO)
+        self.assertEqual(4, panel.details.recordings)
+        panel.department_box.set("Law")
+        panel.department_box.event_generate("<<ComboboxSelected>>")
+        self.wait_for(lambda: panel.details.recordings == 1 and len(panel.list_table.rows) == 1)
+        panel.reset_filters()
+        self.wait_for(lambda: panel.details.recordings == 4 and len(panel.list_table.rows) == 2)
+        panel.search_entry.insert(0, "fire")
+        panel._apply_filters()
+        self.wait_for(lambda: [r.subject for r in panel.list_table.rows] == [FIRE])
+
+    def test_invalid_date_keeps_the_last_filters(self):
+        self.panel.first_day_entry.insert(0, "03/01/2025")
+        self.panel._apply_filters()
+        self.assertEqual("", self.panel.filters.first_day)
+        self.assertIn("Dates must look like", self.panel.status_label.cget("text"))
+
+    def test_switching_lists_and_sorting(self):
+        panel = self.panel
+        panel.show_list("radio")
+        self.wait_for(lambda: [r.subject for r in panel.list_table.rows] == [RADIO])
+        panel.show_list("talkgroup")
+        self.wait_for(lambda: len(panel.list_table.rows) == 2)
+        self.assertEqual(FIRE, panel.list_table.rows[0].subject)  # Most recordings first.
+        panel.list_table.sort_by(0)
+        self.assertEqual("Fire", panel.list_table.tree.item("0", "values")[0])
+        panel.list_table.sort_by(0)
+        self.assertEqual("Police", panel.list_table.tree.item("0", "values")[0])
+
+    def test_recordings_load_in_pages(self):
+        real_load = explorer.queries.load_recordings
+        with mock.patch.object(
+            explorer.queries, "load_recordings",
+            lambda *arguments: real_load(*arguments, **({"limit": 2})),
+        ):
+            self.open(FIRE)
+            self.assertEqual(2, len(self.panel.recordings_table.rows))
+            self.panel.load_more_button.invoke()
+            self.wait_for(lambda: len(self.panel.recordings_table.rows) == 3)
+        self.assertTrue(self.panel.load_more_button.instate(["disabled"]))
+
+    def test_missing_files_cannot_be_opened(self):
+        self.open(POLICE)
+        row = self.panel.recordings_table.rows[0]
+        with mock.patch.object(explorer, "play_file") as play_file:
+            self.panel._play_recording(row)
+            play_file.assert_called_once_with(row.path)
+            (self.audio / "2025-03-02_10-00-00.wav").unlink()
+            self.panel._play_recording(row)
+            self.panel._play_recording(row._replace(is_missing=True))
+            play_file.assert_called_once()
+
+    def test_exports(self):
+        path = str(self.root / "export.csv")
+        with mock.patch.object(self.panel, "_ask_export_path", return_value=path):
+            self.panel.list_export_button.invoke()
+            with open(path, newline="", encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))
+            self.assertEqual(["Fire", "100", "County", "3", "3.0"], rows[1][:5])
+
+            self.open(FIRE)
+            self.panel.details_tabs.select(2)
+            self.window.update()
+            self.panel.details_export_button.invoke()
+            self.wait_for(lambda: "Exported 3" in self.panel.status_label.cget("text"))
+
+
+class DarkExplorerPanelTests(ExplorerPanelTests):
+    use_dark_mode = True
+
+
+if __name__ == "__main__":
+    unittest.main()

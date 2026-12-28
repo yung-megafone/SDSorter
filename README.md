@@ -68,6 +68,12 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
 - Export CSV
 - Built-in charts, with a heatmap for one year or all years
 
+### Explorer
+- Click a talkgroup to see when it is used and which radios use it
+- Click a radio to see every talkgroup it was heard on
+- Heatmap, daily timeline and recordings for each, with double-click playback
+- Filter by system, department, dates or text; export any table to CSV
+
 ### Reliability
 - Handles **millions of files**
 - Avoids:
