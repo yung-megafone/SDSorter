@@ -69,6 +69,7 @@ class RadioRow(NamedTuple):
     subject: Subject
     name: str
     recordings: int
+    airtime: float
     talkgroups: int
     days_heard: int
     last_heard: str
@@ -314,12 +315,15 @@ def _load_radio_rows(connection: sqlite3.Connection, filters: Filters) -> list[R
             Subject("radio", system, radio, None, bool(is_alias)),
             name,
             count,
+            airtime,
             talkgroups,
             days,
             last,
         )
-        for system, radio, is_alias, name, count, talkgroups, days, last in connection.execute(
+        for (system, radio, is_alias, name, count, airtime, talkgroups, days,
+             last) in connection.execute(
             "SELECT r.system, own.radio, own.is_alias, MAX(own.name), COUNT(*),"
+            " IFNULL(SUM(r.duration), 0),"
             " COUNT(DISTINCT CASE WHEN r.tgid = '' THEN 'f' || r.frequency_hz"
             " ELSE r.tgid END),"
             f" COUNT(DISTINCT {DAY_SQL}), MAX(r.started_at)"

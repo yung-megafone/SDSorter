@@ -587,14 +587,19 @@ RADIO_COLUMN = Column(
 SHARE_COLUMN = Column(
     "Share", 65, lambda row: f"{row.share:.1%}", lambda row: row.share, is_number=True
 )
+AIRTIME_COLUMN = Column(
+    "Airtime", 95, lambda row: format_duration(row.airtime), lambda row: row.airtime,
+    is_number=True,
+)
+AIRTIME_PER_DAY_COLUMN = Column(
+    "Per day", 90, lambda row: format_average(row.airtime / row.days_heard),
+    lambda row: row.airtime / row.days_heard, is_number=True,
+)
 
 TALKGROUP_LIST_COLUMNS = [
     NAME_COLUMN, TALKGROUP_ID_COLUMN, SYSTEM_COLUMN,
     count_column("Recordings", 110, "recordings"),
-    Column("Airtime", 95, lambda row: format_duration(row.airtime),
-           lambda row: row.airtime, is_number=True),
-    Column("Per day", 90, lambda row: format_average(row.airtime / row.days_heard),
-           lambda row: row.airtime / row.days_heard, is_number=True),
+    AIRTIME_COLUMN, AIRTIME_PER_DAY_COLUMN,
     count_column("Radios", 75, "radios"),
     count_column("Days", 55, "days_heard"),
     time_column("Last heard", "last_heard"),
@@ -602,6 +607,7 @@ TALKGROUP_LIST_COLUMNS = [
 RADIO_LIST_COLUMNS = [
     RADIO_COLUMN, SYSTEM_COLUMN,
     count_column("Recordings", 110, "recordings"),
+    AIRTIME_COLUMN, AIRTIME_PER_DAY_COLUMN,
     count_column("Talkgroups", 105, "talkgroups"),
     count_column("Days", 55, "days_heard"),
     time_column("Last heard", "last_heard"),

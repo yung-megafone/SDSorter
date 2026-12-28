@@ -132,6 +132,10 @@ class ExplorerPanelTests(ExplorerPanelTestCase):
         panel = self.panel
         panel.show_list("radio")
         self.wait_for(lambda: [r.subject for r in panel.list_table.rows] == [RADIO])
+        # Four one-second recordings on two days.
+        self.assertEqual(
+            ("4", "4.0 s", "2.0 s"), panel.list_table.tree.item("0", "values")[2:5]
+        )
         panel.show_list("talkgroup")
         self.wait_for(lambda: len(panel.list_table.rows) == 2)
         self.assertEqual(FIRE, panel.list_table.rows[0].subject)  # Most recordings first.

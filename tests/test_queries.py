@@ -53,8 +53,8 @@ class ExplorerQueryTests(TemporaryFolderTestCase):
 
     def test_radios_are_separate_per_system(self):
         rows = self.rows("radio")
-        self.assertEqual((3, 2, 2), rows[Subject("radio", "County", "1")][2:5])
-        self.assertEqual((1, 1, 1), rows[Subject("radio", "State", "1")][2:5])
+        self.assertEqual((3, 3.0, 2, 2), rows[Subject("radio", "County", "1")][2:6])
+        self.assertEqual((1, 1.0, 1, 1), rows[Subject("radio", "State", "1")][2:6])
         self.assertEqual("Car", rows[Subject("radio", "County", "7")].name)
 
     def test_filters(self):
