@@ -44,6 +44,7 @@ from typing import Callable, Iterable, Optional
 
 import sdsorter_explorer
 import sdsorter_index
+import sdsorter_names
 
 try:
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -560,6 +561,9 @@ def run_analysis_operation(
         log_callback=log_callback,
         cancel_event=cancel_event,
         count_callback=scan_progress_callback,
+        name_rules=sdsorter_names.load_name_rules(
+            index_database_path.with_name(sdsorter_names.NAME_RULES_FILENAME)
+        ),
     )
     if scan_results.was_cancelled:
         raise RuntimeError("Analysis cancelled by user.")
@@ -1036,6 +1040,7 @@ class SDSorterApplication(BaseWindow):
             self.explorer_tab,
             get_application_index_file_path(),
             use_dark_mode=USING_CUSTOMTKINTER,
+            is_index_busy=lambda: self.analysis_job_is_running,
         )
         self.explorer_panel.pack(fill="both", expand=True)
 
@@ -1785,6 +1790,9 @@ class SDSorterApplication(BaseWindow):
     def start_analysis_job(self) -> None:
         if self.analysis_job_is_running:
             messagebox.showinfo("Analyzer busy", "An analysis job is already running.")
+            return
+        if self.explorer_panel.is_applying_names:
+            messagebox.showinfo("Index busy", "Name rules are being applied. Try again soon.")
             return
 
         analysis_root_directory = self.analysis_root_directory_entry.get().strip().strip('"')

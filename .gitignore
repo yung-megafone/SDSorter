@@ -15,3 +15,5 @@ dist/
 *.log
 sdsorter_settings.json
 fixtures/
+
+sdsorter_name_rules.json

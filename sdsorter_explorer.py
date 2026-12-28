@@ -172,6 +172,14 @@ class QueryWorker:
                 self._connection.interrupt()
             self._condition.notify()
 
+    def cancel(self) -> None:
+        """Drop the current request and its result."""
+        with self._condition:
+            self._latest_request += 1
+            self._pending = None
+            if self._is_running and self._connection is not None:
+                self._connection.interrupt()
+
     def is_latest(self, request: int) -> bool:
         return request == self._latest_request and not self._is_closed
 
@@ -224,7 +232,7 @@ class Table(ttk.Frame):
 
     def __init__(self, parent, columns: list[Column], palette: Palette,
                  on_open: Callable[[Any], None], sort_column: int = 0,
-                 opens_on_double_click: bool = False):
+                 opens_on_double_click: bool = False, allows_many: bool = False):
         super().__init__(parent, style="Explorer.TFrame")
         self.columns = columns
         self.rows: list = []
@@ -235,7 +243,7 @@ class Table(ttk.Frame):
 
         self.tree = ttk.Treeview(
             self, columns=[str(i) for i in range(len(columns))], show="headings",
-            selectmode="browse", style="Explorer.Treeview",
+            selectmode="extended" if allows_many else "browse", style="Explorer.Treeview",
         )
         vertical_scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
         horizontal_scrollbar = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
@@ -288,6 +296,9 @@ class Table(ttk.Frame):
 
     def row_at(self, item: str) -> Any:
         return self.rows[int(item)] if item else None
+
+    def selected_rows(self) -> list:
+        return [self.row_at(item) for item in self.tree.selection()]
 
     def select_row(self, is_wanted: Callable[[Any], bool]) -> None:
         """Highlight a row if it is already in the table."""
@@ -607,12 +618,16 @@ RECORDING_COLUMNS = [
 # ------------------------------------------------------------
 
 class ExplorerPanel(ttk.Frame):
-    def __init__(self, parent, database_path: Path, use_dark_mode: bool):
+    def __init__(self, parent, database_path: Path, use_dark_mode: bool,
+                 is_index_busy: Callable[[], bool] = lambda: False):
         self.palette = DARK_PALETTE if use_dark_mode else LIGHT_PALETTE
         self._configure_styles(use_dark_mode)
         super().__init__(parent, style="Explorer.TFrame")
 
         self.database_path = Path(database_path)
+        self.is_index_busy = is_index_busy  # True while a scan is writing.
+        self.is_applying_names = False
+        self._names_dialog: Optional[tk.Toplevel] = None
         self.filters = Filters()
         self.list_kind = "talkgroup"
         self.subject: Optional[Subject] = None
@@ -738,6 +753,12 @@ class ExplorerPanel(ttk.Frame):
             self._label(bar, text).pack(side="left", padx=(0, 4))
             widget.pack(side="left", padx=(0, 10))
         self._button(bar, "Reset", self.reset_filters).pack(side="left")
+        names_button = self._button(bar, "Names...", self.open_names_dialog)
+        names_button.pack(side="right")
+        Tooltip(
+            names_button, "Merge different spellings of systems, departments and channels",
+            self.palette,
+        )
 
         date_hint = "YYYY-MM-DD, inclusive. Leave empty for no limit."
         Tooltip(self.first_day_entry, date_hint, self.palette)
@@ -956,6 +977,48 @@ class ExplorerPanel(ttk.Frame):
             text=text, foreground=self.palette.error if is_error else self.palette.text
         )
 
+    def run_in_background(
+        self, work: Callable[[], Any], on_done: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        """Run work on its own thread and hand the result to the GUI thread."""
+
+        def run() -> None:
+            try:
+                message = (on_done, work())
+            except Exception as work_error:
+                message = (on_error, work_error)
+            self._result_queue.put((None, 0, *message))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    # -------------------------
+    # Name rules
+    # -------------------------
+
+    def open_names_dialog(self) -> None:
+        from sdsorter_names_dialog import NamesDialog  # It imports this module.
+
+        if not self.database_path.exists():
+            self._set_status("Nothing indexed yet. Run Analyze on a recordings folder first.")
+            return
+        if self._names_dialog is not None and self._names_dialog.winfo_exists():
+            self._names_dialog.lift()
+            return
+        self._names_dialog = NamesDialog(self)
+
+    def reload_after_renaming(self) -> None:
+        """Start over, because the open talkgroup or radio may have a new name."""
+        self._details_worker.cancel()
+        self.subject = None
+        self.history = []
+        self.history_position = -1
+        self._update_navigation()
+        self._show_details(None)
+        self._reset_filter_widgets()
+        self.filters = Filters()
+        self.refresh()
+
     # -------------------------
     # Filters
     # -------------------------
@@ -1074,6 +1137,9 @@ class ExplorerPanel(ttk.Frame):
         for table in self.related_tables.values():
             table.pack_forget()
         if details is None:
+            self.heatmap.set_counts({})
+            self.timeline.set_counts({})
+            self.recordings_table.set_rows([])
             self.title_label.configure(text="")
             self.summary_label.configure(text="Choose a talkgroup or radio from the list.")
             self._update_load_more()
@@ -1182,28 +1248,27 @@ class ExplorerPanel(ttk.Frame):
             return
         self._set_status("Exporting recordings...")
 
-        def export() -> None:
+        def export() -> int:
+            connection = open_index_for_reading(self.database_path)
             try:
-                connection = open_index_for_reading(self.database_path)
-                try:
-                    count = write_table_csv(
-                        path,
-                        ["Started", "Seconds", "TGID or frequency", "Channel", "Radios",
-                         "File", "Missing"],
-                        (
-                            (row.started_at, row.duration, row.talkgroup, row.channel,
-                             row.radios, row.path, int(row.is_missing))
-                            for row in queries.iter_all_recordings(connection, subject, filters)
-                        ),
-                    )
-                finally:
-                    connection.close()
-                message = (self._set_status, f"Exported {count:,} recordings to {path}")
-            except Exception as export_error:
-                message = (self._show_export_error, export_error)
-            self._result_queue.put((None, 0, *message))
+                return write_table_csv(
+                    path,
+                    ["Started", "Seconds", "TGID or frequency", "Channel", "Radios",
+                     "File", "Missing"],
+                    (
+                        (row.started_at, row.duration, row.talkgroup, row.channel,
+                         row.radios, row.path, int(row.is_missing))
+                        for row in queries.iter_all_recordings(connection, subject, filters)
+                    ),
+                )
+            finally:
+                connection.close()
 
-        threading.Thread(target=export, daemon=True).start()
+        self.run_in_background(
+            export,
+            lambda count: self._set_status(f"Exported {count:,} recordings to {path}"),
+            self._show_export_error,
+        )
 
     def _export_table(self, table: Table, name: str) -> None:
         path = self._ask_export_path(name)

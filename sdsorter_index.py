@@ -21,10 +21,12 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, Iterator, NamedTuple, Optional
+from typing import Callable, Iterator, NamedTuple, Optional, Sequence
+
+from sdsorter_names import NameRule, apply_rules, apply_rules_to_index
 
 INDEX_FILENAME = "sdsorter_index.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 FILES_PER_COMMIT = 1000
 
 SCHEMA_SQL = """
@@ -63,6 +65,15 @@ CREATE INDEX idx_rec_freq ON recordings(system, frequency_hz, started_at);
 CREATE INDEX idx_rec_time ON recordings(started_at, duration);
 CREATE INDEX idx_radio ON recording_radios(radio, is_alias, recording_id);
 CREATE INDEX idx_files_recording ON files(recording_id);
+"""
+
+# Version 2 adds name rules. A raw_ column holds the name from the recording if
+# a rule changed it, and is NULL otherwise.
+NAME_RULES_SCHEMA_SQL = """
+ALTER TABLE recordings ADD COLUMN raw_system TEXT;
+ALTER TABLE recordings ADD COLUMN raw_department TEXT;
+ALTER TABLE recordings ADD COLUMN raw_channel TEXT;
+CREATE TABLE index_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
@@ -285,9 +296,10 @@ def open_index(database_path: Path) -> sqlite3.Connection:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA cache_size = -65536")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
+        if version in (0, 1):
             connection.executescript(
-                f"BEGIN;{SCHEMA_SQL}PRAGMA user_version = {SCHEMA_VERSION};COMMIT;"
+                f"BEGIN;{SCHEMA_SQL if version == 0 else ''}{NAME_RULES_SCHEMA_SQL}"
+                f"PRAGMA user_version = {SCHEMA_VERSION};COMMIT;"
             )
         elif version != SCHEMA_VERSION:
             raise RuntimeError(
@@ -366,7 +378,11 @@ def count_wav_entries(
 
 
 def store_recording(
-    connection: sqlite3.Connection, path: str, size: int, mtime_ns: int
+    connection: sqlite3.Connection,
+    path: str,
+    size: int,
+    mtime_ns: int,
+    name_rules: Sequence[NameRule] = (),
 ) -> bool:
     """Index one file. Returns True if the recording was not known before."""
     started_at = parse_start_time(os.path.basename(path))
@@ -383,11 +399,17 @@ def store_recording(
     if known is not None:
         recording_id = known[0]
     else:
+        original_names = (metadata.system, metadata.department, metadata.channel)
+        system, department, channel = names = tuple(
+            apply_rules(name_rules, field_name, name)
+            for field_name, name in zip(("system", "department", "channel"), original_names)
+        )
         recording_id = connection.execute(
             "INSERT INTO recordings (content_key, started_at, day, hour, weekday,"
             " duration, system, system_type, department, channel, site, favorites,"
-            " tgid, frequency_hz, tone_nac, comment)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " tgid, frequency_hz, tone_nac, comment,"
+            " raw_system, raw_department, raw_channel)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 content_key,
                 started_at.isoformat(" "),
@@ -395,16 +417,20 @@ def store_recording(
                 started_at.hour,
                 started_at.weekday(),
                 metadata.duration,
-                metadata.system,
+                system,
                 metadata.system_type,
-                metadata.department,
-                metadata.channel,
+                department,
+                channel,
                 metadata.site,
                 metadata.favorites,
                 metadata.tgid,
                 metadata.frequency_hz,
                 metadata.tone_nac,
                 metadata.comment,
+                *(
+                    original if original != name else None
+                    for original, name in zip(original_names, names)
+                ),
             ),
         ).lastrowid
         connection.executemany(
@@ -443,12 +469,14 @@ def scan_folder(
     log_callback: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     count_callback: Optional[Callable[[int], None]] = None,
+    name_rules: Sequence[NameRule] = (),
 ) -> ScanResults:
     """
     Add every recording below folder to the index.
 
     Unchanged files are skipped. Work is committed in batches, so a cancelled
-    scan keeps what it finished. Files that are gone are marked missing only
+    scan keeps what it finished. The whole index is updated first if name_rules
+    differ from the rules it was built with. Files that are gone are marked missing only
     after a complete scan in which every folder could be read.
     """
     if not os.path.isdir(folder):
@@ -469,6 +497,7 @@ def scan_folder(
 
     connection = open_index(database_path)
     try:
+        apply_rules_to_index(connection, list(name_rules))
         connection.execute("CREATE TEMP TABLE seen_files (path TEXT PRIMARY KEY) WITHOUT ROWID")
 
         for entry in iter_wav_entries(folder, unreadable_folders):
@@ -491,7 +520,7 @@ def scan_folder(
                         connection.execute(
                             "UPDATE files SET missing = 0 WHERE path = ?", (path,)
                         )
-                elif store_recording(connection, path, size, mtime_ns):
+                elif store_recording(connection, path, size, mtime_ns, name_rules):
                     results.new_recordings += 1
             except (OSError, ValueError) as file_error:
                 # ValueError includes names that cannot be stored as UTF-8.

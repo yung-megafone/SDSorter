@@ -75,6 +75,17 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
 - Bursts: how many on a typical active day, and how far apart
 - Heatmap, daily timeline and recordings for each, with double-click playback
 - Filter by system, department, dates or text; export any table to CSV
+- Merge renamed or misspelled systems, departments and channels with **Names...**
+
+#### Merging names
+
+Rules rename things in the index only; recordings are never changed, and removing a rule brings the old names back. A rule is either exact (`SC21` to `STARCOM21`) or a regular expression that must match the whole name:
+
+| Pattern | Replace with | Result |
+| --- | --- | --- |
+| `ISP Troop (\d+) // (.+)` | `ISP Troop \1 - \2` | `ISP Troop 3 // Chicago` becomes `ISP Troop 3 - Chicago` |
+
+SDSorter also suggests merges, based on shared talkgroups and similar spelling. Nothing is merged until you accept it. Rules are saved in `sdsorter_name_rules.json` in the data folder and also apply to later scans.
 
 ### Reliability
 - Handles **millions of files**

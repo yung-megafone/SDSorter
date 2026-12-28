@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import sdsorter_explorer as explorer
+from sdsorter_names import NameRule
 from sdsorter_queries import Subject
 from tests.test_index import TemporaryFolderTestCase
 from tests.wav_builder import write_wav
@@ -29,7 +30,7 @@ class FormattingTests(unittest.TestCase):
         self.assertEqual(["9", "100", "02-063", "Car"], [s.identifier for s in ordered])
 
 
-class ExplorerPanelTests(TemporaryFolderTestCase):
+class ExplorerPanelTestCase(TemporaryFolderTestCase):
     use_dark_mode = False
 
     def setUp(self):
@@ -72,6 +73,8 @@ class ExplorerPanelTests(TemporaryFolderTestCase):
     def wait_for_subject(self, subject):
         self.wait_for(lambda: self.panel.details and self.panel.details.subject == subject)
 
+
+class ExplorerPanelTests(ExplorerPanelTestCase):
     def test_opening_linked_items_and_going_back(self):
         panel = self.panel
         self.open(FIRE)
@@ -164,6 +167,51 @@ class ExplorerPanelTests(TemporaryFolderTestCase):
             self.window.update()
             self.panel.details_export_button.invoke()
             self.wait_for(lambda: "Exported 3" in self.panel.status_label.cget("text"))
+
+
+class NamesDialogTests(ExplorerPanelTestCase):
+    def open_dialog(self):
+        self.panel.open_names_dialog()
+        dialog = self.panel._names_dialog
+        self.wait_for(lambda: "suggestions" in dialog.status_label.cget("text"))
+        return dialog
+
+    def fill(self, dialog, pattern, replacement):
+        dialog._fill_form(NameRule("system", pattern, replacement, True))
+
+    def test_adding_a_rule_renames_the_system(self):
+        self.open(FIRE)
+        dialog = self.open_dialog()
+        self.fill(dialog, "Cou(n)ty", r"State\1")
+        self.assertIn("County  →  Staten", dialog.preview_label.cget("text"))
+        dialog.apply_rule_button.invoke()
+        dialog.save_button.invoke()
+        self.wait_for(lambda: self.panel.list_table.rows
+                      and self.panel.list_table.rows[0].subject.system == "Staten")
+        self.assertFalse(dialog.winfo_exists())
+        self.assertIsNone(self.panel.subject)
+
+        dialog = self.open_dialog()
+        dialog.rules_table.tree.selection_set("0")
+        dialog.rule_buttons[0].invoke()
+        dialog.save_button.invoke()
+        self.wait_for(lambda: self.panel.list_table.rows
+                      and self.panel.list_table.rows[0].subject.system == "County")
+
+    def test_invalid_rule_is_refused(self):
+        dialog = self.open_dialog()
+        self.fill(dialog, "(", "x")
+        self.assertIn("Invalid regular expression", dialog.preview_label.cget("text"))
+        dialog.apply_rule_button.invoke()
+        self.assertEqual([], dialog.rules)
+
+    def test_saving_waits_for_a_running_scan(self):
+        dialog = self.open_dialog()
+        self.panel.is_index_busy = lambda: True
+        with mock.patch("sdsorter_names_dialog.messagebox.showinfo") as showinfo:
+            dialog.save_button.invoke()
+        showinfo.assert_called_once()
+        self.assertTrue(dialog.winfo_exists())
 
 
 class DarkExplorerPanelTests(ExplorerPanelTests):
