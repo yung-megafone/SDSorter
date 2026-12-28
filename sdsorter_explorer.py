@@ -23,6 +23,12 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import Any, Callable, Optional
 
 import sdsorter_queries as queries
+from sdsorter_activity import (
+    BURST_BREAK_MINUTES,
+    SCANNER_SILENCE_MINUTES,
+    describe_bursts,
+    describe_usual_hours,
+)
 from sdsorter_index import open_index_for_reading
 from sdsorter_queries import Filters, Subject, SubjectDetails
 
@@ -33,9 +39,12 @@ WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 ANY_CHOICE = "All"
 
 COVERAGE_NOTE = (
-    "A day counts as covered if any recording from any system exists on it. "
-    "This is an estimate: silence can also mean the scanner was off, out of "
-    "range, on another channel or avoiding that system."
+    "A day or hour counts as covered if any recording from any system exists "
+    "in it. This is an estimate: silence can also mean the scanner was off, out "
+    "of range, on another channel or avoiding that system.\n\n"
+    f"A burst ends after {BURST_BREAK_MINUTES} minutes without a recording on the "
+    "talkgroup. The time between bursts is the median, leaving out gaps with "
+    f"{SCANNER_SILENCE_MINUTES} minutes or more without recordings from any system."
 )
 
 
@@ -613,6 +622,7 @@ class ExplorerPanel(ttk.Frame):
 
         self._system_departments: dict[str, list[str]] = {}
         self._list_cache = queries.ListCache()
+        self._coverage_cache = queries.CoverageCache()  # Used by the details thread.
         self._result_queue: queue.Queue = queue.Queue()
         # Separate threads, so a slow list never delays details.
         self._list_worker = QueryWorker(self.database_path, self._result_queue)
@@ -866,6 +876,11 @@ class ExplorerPanel(ttk.Frame):
         self._load_list(with_filter_choices=True)
         if self.subject is not None:
             self._load_details()
+        else:
+            # Prepare what the first details need while the list is loading.
+            self._details_worker.submit(
+                self._coverage_cache.load, lambda _coverage: None, self._show_error
+            )
 
     def _load_list(self, with_filter_choices: bool = False) -> None:
         kind, filters = self.list_kind, self.filters
@@ -896,7 +911,7 @@ class ExplorerPanel(ttk.Frame):
 
         def work(connection):
             return (
-                queries.load_details(connection, subject, filters),
+                queries.load_details(connection, subject, filters, self._coverage_cache),
                 queries.load_recordings(connection, subject, filters),
             )
 
@@ -1090,14 +1105,14 @@ class ExplorerPanel(ttk.Frame):
     def _build_summary(self, details: SubjectDetails) -> str:
         if not details.recordings:
             return "Not heard with the current filters."
-        return "\n".join(
-            (
-                f"First heard {details.first_heard[:16]}, last heard {details.last_heard[:16]}",
-                f"{details.recordings:,} recordings, {format_duration(details.airtime)} of airtime",
-                f"Heard on {len(details.recordings_per_day):,} of"
-                f" {details.days_covered:,} covered days",
-            )
-        )
+        lines = [
+            f"First heard {details.first_heard[:16]}, last heard {details.last_heard[:16]}",
+            f"{details.recordings:,} recordings, {format_duration(details.airtime)} of airtime",
+            describe_usual_hours(details.usual_hours),
+        ]
+        if details.bursts is not None:
+            lines.append(describe_bursts(details.bursts))
+        return "\n".join(lines)
 
     def _update_load_more(self) -> None:
         total = self.details.recordings if self.details else 0

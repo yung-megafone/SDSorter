@@ -71,6 +71,8 @@ Now with a **full GUI, real-time metrics, and dataset analysis tools** — built
 ### Explorer
 - Click a talkgroup to see when it is used and which radios use it
 - Click a radio to see every talkgroup it was heard on
+- Usual hours in words, such as "Heard on 12 of 30 covered days, mostly 06:00-09:00"
+- Bursts: how many on a typical active day, and how far apart
 - Heatmap, daily timeline and recordings for each, with double-click playback
 - Filter by system, department, dates or text; export any table to CSV
 

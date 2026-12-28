@@ -8,9 +8,20 @@ from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Iterator, NamedTuple, Optional
 
-from sdsorter_index import format_frequency
+from sdsorter_activity import (
+    SECONDS_PER_DAY,
+    BurstSummary,
+    HourCoverage,
+    UsualHours,
+    calculate_usual_hours,
+    convert_to_seconds,
+    find_scanner_silences,
+    summarize_bursts,
+)
+from sdsorter_index import choose_display_name, format_frequency
 
 RECORDINGS_PER_PAGE = 200
+RECORDINGS_PER_NAME = 50
 
 
 @dataclass(frozen=True)
@@ -93,7 +104,8 @@ class SubjectDetails:
     airtime: float = 0.0
     first_heard: str = ""
     last_heard: str = ""
-    days_covered: int = 0
+    usual_hours: Optional[UsualHours] = None
+    bursts: Optional[BurstSummary] = None  # Talkgroups only
     recordings_per_day: Counter = field(default_factory=Counter)  # "YYYY-MM-DD"
     recordings_per_weekday_hour: Counter = field(default_factory=Counter)  # (0-6, 0-23)
     related: list[RelatedRow] = field(default_factory=list)
@@ -233,13 +245,22 @@ class ListCache:
 def find_talkgroup_name(
     connection: sqlite3.Connection, talkgroup: Subject, filters: Filters
 ) -> str:
-    """Return the channel name on the talkgroup's most recent named recording."""
+    """
+    Return the most common channel name on the talkgroup's latest recordings.
+
+    One recording is not enough: the scanner sometimes stores the name of the
+    channel it was on before. Older names are ignored so a rename shows up.
+    """
     source, values = build_subject_source(talkgroup, filters)
-    row = connection.execute(
-        f"SELECT r.channel{source} AND r.channel != '' ORDER BY r.started_at DESC LIMIT 1",
-        values,
-    ).fetchone()
-    return row[0] if row else ""
+    names = Counter(
+        name
+        for (name,) in connection.execute(
+            f"SELECT r.channel{source} AND r.channel != ''"
+            " ORDER BY r.started_at DESC LIMIT ?",
+            values + [RECORDINGS_PER_NAME],
+        )
+    )
+    return choose_display_name(names)
 
 
 def _load_talkgroup_rows(
@@ -309,36 +330,87 @@ def _load_radio_rows(connection: sqlite3.Connection, filters: Filters) -> list[R
     ]
 
 
-def count_covered_days(connection: sqlite3.Connection, filters: Filters) -> int:
-    """Count days with any recording from any system, within the date range."""
-    conditions, values = build_day_conditions(filters)
-    return connection.execute(
-        f"SELECT COUNT(DISTINCT {DAY_SQL}) FROM recordings r{build_where(conditions)}",
-        values,
-    ).fetchone()[0]
+class CoverageCache:
+    """Remembers when any system was recorded, until the index changes."""
+
+    def __init__(self) -> None:
+        self._data_version = None
+        self._hours: list[HourCoverage] = []
+        self._silences: list[tuple[float, float]] = []
+
+    def load(
+        self, connection: sqlite3.Connection
+    ) -> tuple[list[HourCoverage], list[tuple[float, float]]]:
+        """Return the covered hours, and the long silences between them."""
+        data_version = connection.execute("PRAGMA data_version").fetchone()[0]
+        if data_version != self._data_version:
+            self._hours = _load_covered_hours(connection)
+            self._silences = find_scanner_silences(self._hours)
+            self._data_version = data_version
+        return self._hours, self._silences
+
+
+def _load_covered_hours(connection: sqlite3.Connection) -> list[HourCoverage]:
+    day_seconds: dict[str, int] = {}
+    hours = []
+    for first_started_at, end_offset in connection.execute(
+        "SELECT MIN(started_at), MAX(substr(started_at, 15, 2) * 60"
+        " + substr(started_at, 18, 2) + IFNULL(duration, 0))"
+        " FROM recordings GROUP BY substr(started_at, 1, 13)"
+    ):
+        first_start = convert_to_seconds(first_started_at, day_seconds)
+        hours.append(
+            HourCoverage(
+                first_started_at[:10],
+                int(first_started_at[11:13]),
+                first_start,
+                first_start - first_start % 3600 + end_offset,
+            )
+        )
+    return hours
 
 
 def load_details(
-    connection: sqlite3.Connection, subject: Subject, filters: Filters
+    connection: sqlite3.Connection,
+    subject: Subject,
+    filters: Filters,
+    coverage_cache: Optional[CoverageCache] = None,
 ) -> SubjectDetails:
     details = SubjectDetails(subject)
     source, values = build_subject_source(subject, filters)
 
-    weekdays: dict[str, int] = {}
+    day_seconds: dict[str, int] = {}
+    heard_hours: set[tuple[str, int]] = set()
+    spans: list[tuple[float, float]] = []
     started_at = ""
     for started_at, duration in connection.execute(
         f"SELECT r.started_at, r.duration{source} ORDER BY r.started_at", values
     ):
-        day = started_at[:10]
-        if day not in weekdays:
-            weekdays[day] = date.fromisoformat(day).weekday()
+        day, hour = started_at[:10], int(started_at[11:13])
+        start = convert_to_seconds(started_at, day_seconds)
+        spans.append((start, start + (duration or 0)))
+        heard_hours.add((day, hour))
         details.first_heard = details.first_heard or started_at
         details.recordings += 1
         details.airtime += duration or 0
         details.recordings_per_day[day] += 1
-        details.recordings_per_weekday_hour[weekdays[day], int(started_at[11:13])] += 1
+        # Day 1 of the calendar behind these seconds was a Monday.
+        weekday = (day_seconds[day] // SECONDS_PER_DAY - 1) % 7
+        details.recordings_per_weekday_hour[weekday, hour] += 1
     details.last_heard = started_at
-    details.days_covered = count_covered_days(connection, filters)
+
+    covered_hours, scanner_silences = (coverage_cache or CoverageCache()).load(connection)
+    details.usual_hours = calculate_usual_hours(
+        heard_hours,
+        (
+            (covered.day, covered.hour)
+            for covered in covered_hours
+            if (filters.first_day or covered.day) <= covered.day
+            <= (filters.last_day or covered.day)
+        ),
+    )
+    if subject.kind == "talkgroup":
+        details.bursts = summarize_bursts(spans, scanner_silences)
 
     if subject.kind == "talkgroup":
         details.name = find_talkgroup_name(connection, subject, filters)

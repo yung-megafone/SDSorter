@@ -44,6 +44,13 @@ class ExplorerQueryTests(TemporaryFolderTestCase):
         self.assertEqual("155.6925 MHz", SIMPLEX.label)
         self.assertEqual(("Simplex", 1), rows[SIMPLEX][1:3])
 
+    def test_one_wrong_name_does_not_rename_a_talkgroup(self):
+        write_wav(self.audio, "2025-03-09_10-00-00.wav", channel="Police")
+        self.scan()
+        self.assertEqual("Fire", self.rows("talkgroup")[FIRE].name)
+        details = queries.load_details(self.connection, FIRE, Filters())
+        self.assertEqual("Fire", details.name)
+
     def test_radios_are_separate_per_system(self):
         rows = self.rows("radio")
         self.assertEqual((3, 2, 2), rows[Subject("radio", "County", "1")][2:5])
@@ -70,13 +77,29 @@ class ExplorerQueryTests(TemporaryFolderTestCase):
     def test_talkgroup_details(self):
         details = queries.load_details(self.connection, FIRE, Filters())
         self.assertEqual(("Fire", 3, 3.0, 5), (
-            details.name, details.recordings, details.airtime, details.days_covered))
+            details.name, details.recordings, details.airtime, details.usual_hours.days_covered))
         self.assertEqual({"2025-03-01": 2, "2025-03-02": 1}, details.recordings_per_day)
         self.assertEqual(1, details.recordings_per_weekday_hour[5, 11])  # Saturday
         self.assertEqual(
             {("1", "", 2), ("2", "", 1), ("7", "Car", 1)},
             {(r.subject.identifier, r.name, r.recordings) for r in details.related},
         )
+
+    def test_activity_uses_the_whole_index_within_the_dates(self):
+        details = queries.load_details(self.connection, FIRE, Filters())
+        self.assertEqual((2, 5, False), details.usual_hours[:3])
+        # The gap to the next day holds over an hour without any recording, so
+        # only the one from 10:00:01 to 11:00:00 counts.
+        self.assertEqual((3, 1.5, 3599), details.bursts)
+        limited = queries.load_details(
+            self.connection, FIRE, Filters(first_day="2025-03-02", last_day="2025-03-04")
+        )
+        self.assertEqual((1, 3), limited.usual_hours[:2])
+        radio = queries.load_details(
+            self.connection, Subject("radio", "County", "1"), Filters(department="Law")
+        )
+        self.assertEqual((1, 5), radio.usual_hours[:2])
+        self.assertIsNone(radio.bursts)
 
     def test_radio_details(self):
         radio = Subject("radio", "County", "1")

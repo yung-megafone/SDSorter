@@ -1,4 +1,5 @@
 import csv
+import gc
 import time
 import tkinter as tk
 import unittest
@@ -37,7 +38,7 @@ class ExplorerPanelTests(TemporaryFolderTestCase):
             self.window = tk.Tk()
         except tk.TclError as display_error:
             self.skipTest(f"No display: {display_error}")
-        self.addCleanup(self.window.destroy)
+        self.addCleanup(self.release_window)
         self.window.geometry("1200x700")
         for minute in range(3):
             write_wav(self.audio, f"2025-03-01_10-{minute:02d}-00.wav", channel="Fire")
@@ -49,6 +50,12 @@ class ExplorerPanelTests(TemporaryFolderTestCase):
         self.panel.pack(fill="both", expand=True)
         self.panel.refresh()
         self.wait_for(lambda: len(self.panel.list_table.rows) == 2)
+
+    def release_window(self):
+        """Free Tk objects here, or a later query thread may collect them and stall."""
+        self.window.destroy()
+        self.window = self.panel = None
+        gc.collect()
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 5
@@ -69,7 +76,10 @@ class ExplorerPanelTests(TemporaryFolderTestCase):
         panel = self.panel
         self.open(FIRE)
         self.assertIn("Fire  100", panel.title_label.cget("text"))
-        self.assertIn("1 of 2 covered days", panel.summary_label.cget("text"))
+        summary = panel.summary_label.cget("text")
+        self.assertIn("Heard on 1 of 2 covered days", summary)
+        self.assertIn("Not enough data yet", summary)
+        self.assertIn("1 burst per active day", summary)
         related = panel.related_tables["talkgroup"]
         related.tree.selection_set("0")
         related._open_selected()
