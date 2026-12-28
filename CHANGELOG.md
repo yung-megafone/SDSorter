@@ -28,6 +28,7 @@ In the source code, but not yet in a packaged download.
 
 - **Sorting could lose recordings.** Two different files with the same name ended up as one, and in move mode the other was gone. Identical files now count as already sorted, and different ones are saved as `name_1.wav`, `name_2.wav` and so on.
 - Move mode deletes a source only after a byte-for-byte match when it has to copy the file, or when an identical file is already in place.
+- Leaving a folder field empty shows an error. Previously, a sort used the folder the program was started from.
 - Dry runs no longer create folders, and they report name collisions.
 - The daily heatmap adds up the same date in different years instead of showing only one of them.
 - The README no longer describes command-line options that do not exist.
