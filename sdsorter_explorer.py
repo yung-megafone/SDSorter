@@ -80,12 +80,17 @@ def format_duration(seconds: Optional[float]) -> str:
     return f"{minutes} min {whole_seconds:02d} s"
 
 
+def format_average(seconds: float) -> str:
+    """Format an average, for which whole minutes are precise enough."""
+    return format_duration(seconds) if seconds < 60 else format_gap(seconds)
+
+
 def describe_airtime(seconds: float, days_heard: int) -> str:
     """Describe total airtime and the average over the days with recordings."""
-    average = seconds / days_heard
-    # Whole minutes are precise enough for an average.
-    average_text = format_duration(average) if average < 60 else format_gap(average)
-    return f"{format_duration(seconds)} of airtime, about {average_text} per day heard"
+    return (
+        f"{format_duration(seconds)} of airtime,"
+        f" about {format_average(seconds / days_heard)} per day heard"
+    )
 
 
 def format_radio(subject: Subject, name: str) -> str:
@@ -588,6 +593,8 @@ TALKGROUP_LIST_COLUMNS = [
     count_column("Recordings", 110, "recordings"),
     Column("Airtime", 95, lambda row: format_duration(row.airtime),
            lambda row: row.airtime, is_number=True),
+    Column("Per day", 90, lambda row: format_average(row.airtime / row.days_heard),
+           lambda row: row.airtime / row.days_heard, is_number=True),
     count_column("Radios", 75, "radios"),
     count_column("Days", 55, "days_heard"),
     time_column("Last heard", "last_heard"),

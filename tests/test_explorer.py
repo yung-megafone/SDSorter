@@ -169,7 +169,8 @@ class ExplorerPanelTests(ExplorerPanelTestCase):
             self.panel.list_export_button.invoke()
             with open(path, newline="", encoding="utf-8") as handle:
                 rows = list(csv.reader(handle))
-            self.assertEqual(["Fire", "100", "County", "3", "3.0"], rows[1][:5])
+            self.assertEqual(["Airtime", "Per day"], rows[0][4:6])
+            self.assertEqual(["Fire", "100", "County", "3", "3.0", "3.0"], rows[1][:6])
 
             self.open(FIRE)
             self.panel.details_tabs.select(2)
