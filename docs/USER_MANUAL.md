@@ -96,6 +96,7 @@ Shows when talkgroups and radios are heard, and how they are connected. Run Anal
 | System, Department | Limits everything to one system or department |
 | From, To | Limits everything to these dates, written as `2026-03-02`. Both days are included. Press Enter to apply |
 | Search | Narrows the list on the left as you type |
+| Said | Shows only recordings in which these words were said. See [Transcripts](#transcripts) |
 | Reset | Clears all filters |
 | Names... | Merges different spellings. See [Merging names](NAMES.md) |
 
@@ -108,7 +109,7 @@ Search matches part of a name or ID. It also follows connections: a complete rad
 | Column | Meaning |
 | --- | --- |
 | Name / Radio | The usual recent name of the talkgroup, or the radio's ID and its name if it has one |
-| TGID / freq. | The talkgroup ID, or the frequency of a conventional channel |
+| TGID / freq. | The talkgroup ID, or the frequency of a conventional channel. Both, as in `1 @ 463.5750 MHz`, for [repeaters that can share an ID](HOW_IT_WORKS.md#what-counts-as-one-talkgroup-or-radio) |
 | System | The same ID on two systems is two entries |
 | Recordings | Number of recordings, with copies counted once |
 | Airtime | Total length of those recordings |
@@ -136,6 +137,21 @@ Click a row to open it. The lines at the top give the first and last time heard,
 - Double-click a recording to play it in your usual player.
 - Right-click it for **Play** and **Show in folder**.
 - "(missing)" means the file was gone at the last scan. Its history still counts.
+
+### Transcripts
+
+**Transcribe** turns the speech on the open talkgroup or radio into text, newest recordings first. The text appears in the **Transcript** column of the **Recordings** tab as it is made. Select a row to read all of it, and double-click to hear the recording.
+
+- The first time, it offers to download the speech model and its software: about 4 GB with an NVIDIA card, 2 GB without. This needs Python 3.11 or later.
+- It works in the background. You can keep exploring, or press **Stop**. Finished recordings are saved at once and never done again.
+- The From, To and Department filters apply. Set them to transcribe only part of a busy talkgroup.
+- Recordings under 1 second are left out, because the model mostly makes up text for them.
+- "(?)" marks text that is probably wrong. "(no speech found)" means just that.
+
+**Said** finds recordings by their text, everywhere in Explore. `air handler` finds those words next to each other, in any case. The last word may be unfinished. The lists, totals and charts then count only matching recordings, and recordings that have not been transcribed are never found.
+
+> [!IMPORTANT]
+> Transcripts contain mistakes, above all in names, addresses, plates and numbers. Listen to the recording before relying on one. They can also hold private or medical details, so check exports before sharing them.
 
 ### Export
 

@@ -17,9 +17,10 @@ Analyze keeps what it reads in a database, `sdsorter_index.db`. It holds the tim
 ## What counts as one talkgroup or radio
 
 - A **talkgroup** is a system plus a talkgroup ID. A conventional channel has no ID and is identified by its frequency.
+- Repeaters of a system the scanner calls "OneFrequency" are also told apart by frequency, because unrelated ones often use the same ID, such as 1. On trunked systems the frequency changes with every recording and is ignored.
 - A **radio** is a system plus a radio ID. If your scanner shows a name you programmed, the ID is usually still in the file, so named and unnamed recordings of a radio end up together. Without the ID, the name is used.
 - Hex IDs are converted to decimal, so changing that scanner setting does not split anything.
-- A talkgroup's name is the most common one on its latest 50 named recordings. The newest name alone is not reliable, because the scanner sometimes stores the name of the channel it was on before.
+- A talkgroup's name is the most common one on its latest 50 named recordings. A repeater without a name gets the name of its site. The newest name alone is not reliable, because the scanner sometimes stores the name of the channel it was on before.
 
 A recording can name two radios. Both are counted. There may have been more speakers than the scanner stored.
 
@@ -65,10 +66,22 @@ A burst is a group of recordings close together, such as one incident or one con
 
 Both numbers are medians, so one unusual day does not distort them. Gaps are left out if they contain an hour or more without a recording from any system, because the scanner was probably off.
 
+## Transcripts
+
+Speech is recognized by Whisper large-v3-turbo, an open model that runs on your computer. It is set to English.
+
+**Speed.** An RTX 5070 did about 7 recordings a second. Without an NVIDIA card, expect several seconds per recording: a six-core i5-10400 needed about 6.
+
+**Accuracy.** Clear audio comes out readable. Digital voice, noise and radio jargon cause mistakes, and Whisper sometimes writes "Thank you" when nobody spoke. A transcript is marked "(?)" if it is only such a phrase or if the model's own confidence was low. Neither catches every mistake.
+
+**Memory.** The model needs about 2 GB. It runs as a separate program, so a failure does not affect SDSorter. On Linux it does not start when memory is short, stops before memory is full, and is the first program the system closes if that happens anyway.
+
+**Storage.** Transcripts are kept in `sdsorter_transcripts.db`, not in the recordings. They belong to the recording, so copies share one and they survive a new index.
+
 ## Changing the thresholds
 
 The numbers above are named constants at the top of `sdsorter_activity.py`. There is no setting for them in the app.
 
 ## Privacy
 
-SDSorter works only on your computer. It does not upload anything or check for updates. The index, exports and screenshots do show what you listened to, so think before you share them.
+SDSorter works only on your computer. It does not upload anything or check for updates. It uses the internet only if you agree to the download for transcribing, which comes from PyPI and Hugging Face. The index, transcripts, exports and screenshots do show what you listened to, so think before you share them.

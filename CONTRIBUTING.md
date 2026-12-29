@@ -52,6 +52,8 @@ In PowerShell, set the variable first: `$env:SDSORTER_FIXTURES = "..\bearcatter\
 | `sdsorter_explorer.py` | The Explore tab |
 | `sdsorter_names.py` | Name rules and suggestions |
 | `sdsorter_names_dialog.py` | The Names window |
+| `sdsorter_transcripts.py` | Storing transcripts, and the job that makes them |
+| `sdsorter_transcribe_worker.py` | The speech model's own process. Runs in a separate environment, so it imports nothing from SDSorter |
 | `tests/` | The tests, and `wav_builder.py`, which makes synthetic recordings |
 
 [How it works](docs/HOW_IT_WORKS.md) and [WAV format](docs/WAV_FORMAT.md) explain the ideas behind them.

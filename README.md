@@ -77,6 +77,7 @@ python sdsorter.py
 - Usual hours, bursts, airtime, a weekday and hour heatmap and a daily timeline for every talkgroup and radio
 - Click from a talkgroup to its radios, and from a radio to its talkgroups
 - Filter by system, department, dates or text, and export any table to CSV
+- **Transcribe** a talkgroup on your own computer and search for what was said. An optional download
 - Merge names that changed or were misspelled, with exact or regex rules and suggestions. Your recordings are never changed
 
 ![The talkgroups one radio was heard on](docs/images/explore-radio.png)
