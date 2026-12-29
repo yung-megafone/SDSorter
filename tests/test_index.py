@@ -238,6 +238,26 @@ class ScanTests(TemporaryFolderTestCase):
         self.scan()
         self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in paths])
 
+    def test_version_2_index_is_upgraded(self):
+        self.database.parent.mkdir()
+        connection = sqlite3.connect(self.database)
+        connection.executescript(index.SCHEMA_SQL + index.NAME_RULES_SCHEMA_SQL)
+        connection.executemany(
+            "INSERT INTO recordings (content_key, started_at, day, hour, weekday, system,"
+            " system_type, tgid, frequency_hz) VALUES (?, '', '', 0, 0, '', ?, ?, 5)",
+            [("a", "P25Standard", "1"), ("b", "DmrOneFrequency", "1"), ("c", "", "")],
+        )
+        connection.execute("PRAGMA user_version = 2")
+        connection.commit()
+        connection.close()
+        self.assertTrue(index.needs_preparation(self.database))
+        index.open_index(self.database).close()
+        self.assertFalse(index.needs_preparation(self.database))
+        self.assertEqual(
+            [(None,), (5,), (5,)],
+            self.query("SELECT channel_hz FROM recordings ORDER BY content_key"),
+        )
+
     def test_newer_schema_is_refused(self):
         index.open_index(self.database).close()
         connection = sqlite3.connect(self.database)

@@ -9,6 +9,7 @@ import sdsorter_explorer as explorer
 from sdsorter_names import NameRule
 from sdsorter_queries import Subject
 from tests.test_index import TemporaryFolderTestCase
+from tests.test_transcripts import use_fake_worker
 from tests.wav_builder import write_wav
 
 FIRE = Subject("talkgroup", "County", "100")
@@ -181,6 +182,58 @@ class ExplorerPanelTests(ExplorerPanelTestCase):
             self.window.update()
             self.panel.details_export_button.invoke()
             self.wait_for(lambda: "Exported 3" in self.panel.status_label.cget("text"))
+
+
+class TranscriptionPanelTests(ExplorerPanelTestCase):
+    def setUp(self):
+        super().setUp()
+        use_fake_worker(self, self.root)
+
+    def finish(self):
+        self.wait_for(lambda: self.panel._speech_job is None)
+
+    def test_transcripts_appear_and_can_be_searched(self):
+        self.assertTrue(self.panel.transcribe_button.instate(["disabled"]))
+        self.open(FIRE)
+        self.panel.transcribe_button.invoke()
+        self.assertEqual("Stop", self.panel.transcribe_button.cget("text"))
+        self.finish()
+        self.assertEqual("Transcribe", self.panel.transcribe_button.cget("text"))
+        self.assertIn("3 recordings", self.panel.transcription_label.cget("text"))
+        table = self.panel.recordings_table
+        self.assertTrue(all("Air Handler" in table.tree.set(i, "2") for i in "012"))
+        table.tree.selection_set("0")
+        self.window.update()
+        self.assertIn("Air Handler", self.panel.transcript_text.get("1.0", "end"))
+        self.panel.said_entry.insert(0, "air handler")
+        self.panel._apply_filters()
+        self.wait_for(lambda: len(self.panel.list_table.rows) == 1)
+        self.assertEqual(FIRE, self.panel.list_table.rows[0].subject)
+
+    def test_stopping(self):
+        write_wav(self.audio, "2025-03-01_13-00-00.wav", channel="Fire")  # Takes long.
+        self.scan()
+        self.open(FIRE)
+        self.panel.transcribe_button.invoke()
+        self.wait_for(lambda: self.panel._speech_job._process is not None)
+        self.panel.transcribe_button.invoke()
+        self.finish()
+        self.assertIn("stopped", self.panel.transcription_label.cget("text"))
+
+    def test_nothing_is_downloaded_without_asking(self):
+        self.open(FIRE)
+        with mock.patch.object(explorer.SpeechFiles, "are_installed", lambda self: False), \
+                mock.patch.object(explorer.messagebox, "askyesno", return_value=False) as ask:
+            self.panel.transcribe_button.invoke()
+        ask.assert_called_once()
+        self.assertIsNone(self.panel._speech_job)
+
+    def test_older_index_is_upgraded_when_opened(self):
+        with mock.patch.object(explorer, "needs_preparation", side_effect=[True, False]):
+            self.panel.refresh()
+            self.assertTrue(self.panel._is_preparing)
+            self.wait_for(lambda: not self.panel._is_preparing)
+        self.wait_for(lambda: "2 talkgroups" in self.panel.status_label.cget("text"))
 
 
 class NamesDialogTests(ExplorerPanelTestCase):

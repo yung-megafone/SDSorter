@@ -51,6 +51,37 @@ class ExplorerQueryTests(TemporaryFolderTestCase):
         details = queries.load_details(self.connection, FIRE, Filters())
         self.assertEqual("Fire", details.name)
 
+    def test_repeaters_sharing_a_tgid_are_separate(self):
+        for minute, (system, system_type, frequency) in enumerate((
+            ("Plant", "DmrOneFrequency", "04635750"), ("Plant", "DmrOneFrequency", "04613500"),
+            ("Trunked", "P25Standard", "08510000"), ("Trunked", "P25Standard", "08520000"),
+        )):
+            write_wav(self.audio, f"2025-04-01_10-{minute:02d}-00.wav", system=system,
+                      system_type=system_type, frequency=frequency, tgid="TGID:1", channel="")
+        self.scan()
+        labels = {
+            (subject.system, subject.label): (row.name, row.recordings)
+            for subject, row in self.rows("talkgroup").items()
+            if subject.system in ("Plant", "Trunked")
+        }
+        self.assertEqual(
+            {
+                ("Plant", "1 @ 463.5750 MHz"): ("Main Site", 1),
+                ("Plant", "1 @ 461.3500 MHz"): ("Main Site", 1),
+                ("Trunked", "1"): ("", 2),
+            },
+            labels,
+        )
+        repeater = Subject("talkgroup", "Plant", "1", 463575000)
+        details = queries.load_details(self.connection, repeater, Filters())
+        self.assertEqual(1, details.recordings)
+        radio = queries.load_details(
+            self.connection, Subject("radio", "Plant", "1"), Filters()
+        )
+        self.assertEqual(2, len(radio.related))
+        summary = index.summarize_folder(self.database, str(self.audio))
+        self.assertIn(("Plant", "1 @ 463.5750 MHz", "", 1), summary.talkgroups)
+
     def test_radios_are_separate_per_system(self):
         rows = self.rows("radio")
         self.assertEqual((3, 3.0, 2, 2), rows[Subject("radio", "County", "1")][2:6])

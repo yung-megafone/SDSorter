@@ -24,9 +24,14 @@ from pathlib import Path
 from typing import Callable, Iterator, NamedTuple, Optional, Sequence
 
 from sdsorter_names import NameRule, apply_rules, apply_rules_to_index
+from sdsorter_transcripts import (
+    attach_transcripts,
+    create_transcript_store,
+    find_transcript_store,
+)
 
 INDEX_FILENAME = "sdsorter_index.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 FILES_PER_COMMIT = 1000
 
 SCHEMA_SQL = """
@@ -75,6 +80,21 @@ ALTER TABLE recordings ADD COLUMN raw_department TEXT;
 ALTER TABLE recordings ADD COLUMN raw_channel TEXT;
 CREATE TABLE index_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+
+# Version 3 adds channel_hz: the frequency if it is part of what identifies the
+# channel, otherwise NULL. Conventional channels have no TGID, and repeaters of
+# "OneFrequency" systems often share one, such as TGID 1. On trunked systems the
+# frequency changes from one recording to the next.
+CHANNEL_SCHEMA_SQL = """
+ALTER TABLE recordings ADD COLUMN channel_hz INTEGER;
+UPDATE recordings SET channel_hz = frequency_hz
+  WHERE tgid = '' OR system_type LIKE '%OneFrequency';
+DROP INDEX idx_rec_tg;
+DROP INDEX idx_rec_freq;
+CREATE INDEX idx_rec_tg ON recordings(system, tgid, channel_hz, started_at, duration);
+"""
+
+SCHEMA_UPGRADES = (SCHEMA_SQL, NAME_RULES_SCHEMA_SQL, CHANNEL_SCHEMA_SQL)
 
 
 # ------------------------------------------------------------
@@ -259,6 +279,13 @@ def read_recording_metadata(path: str) -> RecordingMetadata:
     )
 
 
+def find_channel_frequency(metadata: RecordingMetadata) -> Optional[int]:
+    """Return the frequency if it helps identify the channel. See CHANNEL_SCHEMA_SQL."""
+    if not metadata.tgid or metadata.system_type.lower().endswith("onefrequency"):
+        return metadata.frequency_hz
+    return None
+
+
 def parse_start_time(recording_filename: str) -> datetime:
     """Read the start time from a name such as 2025-03-01_10-20-30_1.wav."""
     try:
@@ -295,32 +322,78 @@ def open_index(database_path: Path) -> sqlite3.Connection:
         connection.execute("PRAGMA synchronous = NORMAL")
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA cache_size = -65536")
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version in (0, 1):
-            connection.executescript(
-                f"BEGIN;{SCHEMA_SQL if version == 0 else ''}{NAME_RULES_SCHEMA_SQL}"
-                f"PRAGMA user_version = {SCHEMA_VERSION};COMMIT;"
-            )
-        elif version != SCHEMA_VERSION:
-            raise RuntimeError(
-                f"The index at {database_path} has version {version}, but this "
-                f"program needs version {SCHEMA_VERSION}."
-            )
+        upgrade_schema(connection)
+        create_transcript_store(database_path)
     except BaseException:
         connection.close()
         raise
     return connection
 
 
+def read_schema_version(connection: sqlite3.Connection) -> int:
+    return connection.execute("PRAGMA user_version").fetchone()[0]
+
+
+def upgrade_schema(connection: sqlite3.Connection) -> None:
+    """Create the tables, or bring an index from an older version up to date."""
+    if read_schema_version(connection) == SCHEMA_VERSION:
+        return
+    # Take the lock before looking again: another connection may be upgrading.
+    connection.execute("BEGIN IMMEDIATE")
+    version = read_schema_version(connection)
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"The index has version {version}, but this program needs version"
+            f" {SCHEMA_VERSION}. It was made by a newer SDSorter."
+        )
+    for schema_sql in SCHEMA_UPGRADES[version:]:
+        for statement in schema_sql.split(";"):  # executescript() would commit.
+            connection.execute(statement)
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    connection.commit()
+    if version:
+        update_statistics(connection)
+
+
+def update_statistics(connection: sqlite3.Connection) -> None:
+    """Help SQLite choose the right indexes."""
+    connection.execute("PRAGMA analysis_limit = 1000")
+    connection.execute("ANALYZE")
+    connection.commit()
+
+
+def needs_preparation(database_path: Path) -> bool:
+    """Tell whether open_index() must run before the index can be read."""
+    connection = sqlite3.connect(
+        Path(database_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+    )
+    try:
+        return (
+            read_schema_version(connection) != SCHEMA_VERSION
+            or not find_transcript_store(database_path).exists()
+        )
+    finally:
+        connection.close()
+
+
 def open_index_for_reading(database_path: Path) -> sqlite3.Connection:
-    """Open a read-only connection. Each thread needs its own."""
+    """
+    Open a read-only connection. Each thread needs its own.
+
+    The transcripts are available as the table "transcripts".
+    """
     connection = sqlite3.connect(
         Path(database_path).resolve().as_uri() + "?mode=ro",
         uri=True,
         timeout=30,
         check_same_thread=False,  # Lets another thread call interrupt().
     )
-    connection.execute("PRAGMA cache_size = -65536")
+    try:
+        connection.execute("PRAGMA cache_size = -65536")
+        attach_transcripts(connection, database_path)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -407,9 +480,9 @@ def store_recording(
         recording_id = connection.execute(
             "INSERT INTO recordings (content_key, started_at, day, hour, weekday,"
             " duration, system, system_type, department, channel, site, favorites,"
-            " tgid, frequency_hz, tone_nac, comment,"
+            " tgid, frequency_hz, channel_hz, tone_nac, comment,"
             " raw_system, raw_department, raw_channel)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 content_key,
                 started_at.isoformat(" "),
@@ -425,6 +498,7 @@ def store_recording(
                 metadata.favorites,
                 metadata.tgid,
                 metadata.frequency_hz,
+                find_channel_frequency(metadata),
                 metadata.tone_nac,
                 metadata.comment,
                 *(
@@ -563,9 +637,7 @@ def scan_folder(
                 path_range,
             ).rowcount
         connection.commit()
-        connection.execute("PRAGMA analysis_limit = 1000")
-        connection.execute("ANALYZE")
-        connection.commit()
+        update_statistics(connection)
     finally:
         connection.close()
     return results
@@ -597,6 +669,10 @@ def format_frequency(frequency_hz: Optional[int]) -> str:
     return f"{frequency_hz / 1_000_000:.4f} MHz" if frequency_hz else ""
 
 
+def format_talkgroup(tgid: str, channel_hz: Optional[int]) -> str:
+    return " @ ".join(part for part in (tgid, format_frequency(channel_hz)) if part)
+
+
 def summarize_folder(database_path: Path, folder: str) -> FolderSummary:
     """Summarize the recordings currently present below folder."""
     summary = FolderSummary()
@@ -615,11 +691,11 @@ def summarize_folder(database_path: Path, folder: str) -> FolderSummary:
         talkgroup_names: dict[tuple, Counter] = defaultdict(Counter)
         rows = connection.execute(
             "SELECT system, department, channel, comment, tone_nac, tgid,"
-            " CASE WHEN tgid = '' THEN frequency_hz END, COUNT(*)"
+            " channel_hz, COUNT(*)"
             " FROM selected CROSS JOIN recordings USING (id)"
             " GROUP BY 1, 2, 3, 4, 5, 6, 7"
         )
-        for (system, department, channel, comment, tone, tgid, frequency_hz,
+        for (system, department, channel, comment, tone, tgid, channel_hz,
              count) in rows:
             for counter, value in (
                 (summary.systems, system),
@@ -630,8 +706,8 @@ def summarize_folder(database_path: Path, folder: str) -> FolderSummary:
             ):
                 if value:
                     counter[value] += count
-            if tgid or frequency_hz:
-                key = (system, tgid or format_frequency(frequency_hz))
+            if tgid or channel_hz:
+                key = (system, format_talkgroup(tgid, channel_hz))
                 talkgroup_names[key][channel] += count
 
         for day, hour, count in connection.execute(

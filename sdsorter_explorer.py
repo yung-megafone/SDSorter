@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
@@ -30,8 +31,17 @@ from sdsorter_activity import (
     describe_usual_hours,
     format_gap,
 )
-from sdsorter_index import open_index_for_reading
+from sdsorter_index import needs_preparation, open_index, open_index_for_reading
 from sdsorter_queries import Filters, Subject, SubjectDetails
+from sdsorter_transcripts import (
+    MINIMUM_SECONDS,
+    Clip,
+    SpeechFiles,
+    SpeechJob,
+    Transcript,
+    TranscriptionCancelled,
+    has_nvidia_card,
+)
 
 RESULT_POLL_MILLISECONDS = 50
 SEARCH_DELAY_MILLISECONDS = 300
@@ -80,9 +90,21 @@ def format_duration(seconds: Optional[float]) -> str:
     return f"{minutes} min {whole_seconds:02d} s"
 
 
+def format_transcript(row) -> str:
+    if row.transcript is None:
+        return ""
+    if not row.transcript:
+        return "(no speech found)"
+    return ("(?) " if row.is_doubtful else "") + row.transcript
+
+
 def format_average(seconds: float) -> str:
     """Format an average, for which whole minutes are precise enough."""
     return format_duration(seconds) if seconds < 60 else format_gap(seconds)
+
+
+def format_remaining(seconds: float) -> str:
+    return "under a minute left" if seconds < 60 else f"about {format_gap(seconds)} left"
 
 
 def describe_airtime(seconds: float, days_heard: int) -> str:
@@ -102,8 +124,8 @@ def format_radio(subject: Subject, name: str) -> str:
 def identifier_sort_key(subject: Subject) -> tuple:
     """Sort numbers by value, before other text."""
     if subject.identifier.isdecimal():
-        return (0, int(subject.identifier), "")
-    return (1, subject.frequency_hz or 0, subject.identifier.lower())
+        return (0, int(subject.identifier), subject.channel_hz or 0)
+    return (1, subject.channel_hz or 0, subject.identifier.lower())
 
 
 def blend_colors(first: str, second: str, fraction: float) -> str:
@@ -313,6 +335,12 @@ class Table(ttk.Frame):
 
     def selected_rows(self) -> list:
         return [self.row_at(item) for item in self.tree.selection()]
+
+    def replace_row(self, index: int, row: Any) -> None:
+        """Update one row in place, without sorting again."""
+        self.rows[index] = row
+        if self.tree.exists(str(index)):
+            self.tree.item(str(index), values=[column.text(row) for column in self.columns])
 
     def select_row(self, is_wanted: Callable[[Any], bool]) -> None:
         """Highlight a row if it is already in the table."""
@@ -572,12 +600,12 @@ def time_column(title: str, field_name: str) -> Column:
     )
 
 
-NAME_COLUMN = Column("Name", 200, lambda row: row.name, lambda row: row.name.lower())
+NAME_COLUMN = Column("Name", 170, lambda row: row.name, lambda row: row.name.lower())
 SYSTEM_COLUMN = Column(
     "System", 100, lambda row: row.subject.system, lambda row: row.subject.system.lower()
 )
 TALKGROUP_ID_COLUMN = Column(
-    "TGID / freq.", 105, lambda row: row.subject.label,
+    "TGID / freq.", 135, lambda row: row.subject.label,
     lambda row: identifier_sort_key(row.subject),
 )
 RADIO_COLUMN = Column(
@@ -626,8 +654,9 @@ RECORDING_COLUMNS = [
            is_number=True),
     Column("Length", 70, lambda row: format_duration(row.duration),
            lambda row: row.duration or 0, is_number=True),
+    Column("Transcript", 330, format_transcript, lambda row: (row.transcript or "").lower()),
     Column("Channel", 170, lambda row: row.channel, lambda row: row.channel.lower()),
-    Column("TGID / freq.", 105, lambda row: row.talkgroup, lambda row: row.talkgroup),
+    Column("TGID / freq.", 135, lambda row: row.talkgroup, lambda row: row.talkgroup),
     Column("Radios", 160, lambda row: row.radios, lambda row: row.radios.lower()),
     Column("File", 220,
            lambda row: ("(missing) " if row.is_missing else "") + os.path.basename(row.path),
@@ -665,6 +694,10 @@ class ExplorerPanel(ttk.Frame):
         self._list_worker = QueryWorker(self.database_path, self._result_queue)
         self._details_worker = QueryWorker(self.database_path, self._result_queue)
         self._search_job: Optional[str] = None
+        self._speech_job: Optional[SpeechJob] = None
+        self._speech_thread: Optional[threading.Thread] = None
+        self._new_transcripts: dict[int, Transcript] = {}  # By recording, for this job
+        self._is_preparing = False
         self._has_loaded = False
         self._is_closed = False
 
@@ -756,27 +789,29 @@ class ExplorerPanel(ttk.Frame):
     def _build_filter_bar(self) -> None:
         bar = ttk.Frame(self, style="Explorer.TFrame")
         bar.pack(fill="x", padx=8, pady=(8, 4))
+        # Packed first, so a narrow window cannot hide it.
+        names_button = self._button(bar, "Names...", self.open_names_dialog)
+        names_button.pack(side="right")
 
         self.system_box = ttk.Combobox(
-            bar, state="readonly", width=16, style="Explorer.TCombobox", values=[ANY_CHOICE]
+            bar, state="readonly", width=13, style="Explorer.TCombobox", values=[ANY_CHOICE]
         )
         self.department_box = ttk.Combobox(
-            bar, state="readonly", width=22, style="Explorer.TCombobox", values=[ANY_CHOICE]
+            bar, state="readonly", width=16, style="Explorer.TCombobox", values=[ANY_CHOICE]
         )
-        self.first_day_entry = ttk.Entry(bar, width=11, style="Explorer.TEntry")
-        self.last_day_entry = ttk.Entry(bar, width=11, style="Explorer.TEntry")
-        self.search_entry = ttk.Entry(bar, width=20, style="Explorer.TEntry")
+        self.first_day_entry = ttk.Entry(bar, width=10, style="Explorer.TEntry")
+        self.last_day_entry = ttk.Entry(bar, width=10, style="Explorer.TEntry")
+        self.search_entry = ttk.Entry(bar, width=13, style="Explorer.TEntry")
+        self.said_entry = ttk.Entry(bar, width=13, style="Explorer.TEntry")
         self._default_entry_color = self.palette.text
         for text, widget in (
             ("System", self.system_box), ("Department", self.department_box),
             ("From", self.first_day_entry), ("To", self.last_day_entry),
-            ("Search", self.search_entry),
+            ("Search", self.search_entry), ("Said", self.said_entry),
         ):
             self._label(bar, text).pack(side="left", padx=(0, 4))
-            widget.pack(side="left", padx=(0, 10))
+            widget.pack(side="left", padx=(0, 8))
         self._button(bar, "Reset", self.reset_filters).pack(side="left")
-        names_button = self._button(bar, "Names...", self.open_names_dialog)
-        names_button.pack(side="right")
         Tooltip(
             names_button, "Merge different spellings of systems, departments and channels",
             self.palette,
@@ -786,13 +821,20 @@ class ExplorerPanel(ttk.Frame):
         Tooltip(self.first_day_entry, date_hint, self.palette)
         Tooltip(self.last_day_entry, date_hint, self.palette)
         Tooltip(self.search_entry, "Name, TGID or UID", self.palette)
+        Tooltip(
+            self.said_entry,
+            "Show only recordings in which these words were said, one after another."
+            " Finds only what has been transcribed.",
+            self.palette,
+        )
 
         self.system_box.bind("<<ComboboxSelected>>", self._handle_system_choice)
         self.department_box.bind("<<ComboboxSelected>>", lambda _event: self._apply_filters())
         for entry in (self.first_day_entry, self.last_day_entry):
             entry.bind("<Return>", lambda _event: self._apply_filters())
             entry.bind("<FocusOut>", lambda _event: self._apply_filters())
-        self.search_entry.bind("<KeyRelease>", self._handle_search_key)
+        for entry in (self.search_entry, self.said_entry):
+            entry.bind("<KeyRelease>", self._handle_search_key)
         self._reset_filter_widgets()
 
     def _build_panes(self) -> None:
@@ -841,6 +883,18 @@ class ExplorerPanel(ttk.Frame):
             details_bar, "Export CSV", self._export_details_table
         )
         self.details_export_button.pack(side="right")
+        self.transcribe_button = self._button(
+            details_bar, "Transcribe", self._toggle_transcription
+        )
+        self.transcribe_button.pack(side="right", padx=(0, 4))
+        Tooltip(
+            self.transcribe_button,
+            "Turn the speech on this talkgroup or radio into text, newest first, within"
+            " the filters. Runs on this computer. Recordings under"
+            f" {MINIMUM_SECONDS:.0f} second and finished ones are left out.",
+            self.palette,
+        )
+        self.transcription_label = self._label(details_pane)
 
         title_font = tkfont.nametofont("TkDefaultFont").copy()
         title_font.configure(weight="bold", size=title_font.cget("size") + 3)
@@ -885,11 +939,20 @@ class ExplorerPanel(ttk.Frame):
 
         self.load_more_button = self._button(recordings_tab, "Load more", self._load_more)
         self.load_more_button.pack(side="bottom", pady=4)
+        self.transcript_text = tk.Text(
+            recordings_tab, height=3, wrap="word", state="disabled", relief="flat",
+            font="TkDefaultFont", padx=6, pady=4, highlightthickness=0,
+            background=self.palette.field, foreground=self.palette.text,
+        )
+        self.transcript_text.pack(side="bottom", fill="x", pady=(4, 0))
         self.recordings_table = Table(
             recordings_tab, RECORDING_COLUMNS, self.palette, self._play_recording,
             opens_on_double_click=True,
         )
         self.recordings_table.pack(fill="both", expand=True)
+        self.recordings_table.tree.bind(
+            "<<TreeviewSelect>>", lambda _event: self._show_full_transcript()
+        )
         self.recording_menu = tk.Menu(self, tearoff=False)
         self.recording_menu.add_command(label="Play")
         self.recording_menu.add_command(label="Show in folder")
@@ -915,6 +978,16 @@ class ExplorerPanel(ttk.Frame):
         if not self.database_path.exists():
             self._set_status("Nothing indexed yet. Run Analyze on a recordings folder first.")
             return
+        if self._is_preparing:
+            return
+        try:
+            must_prepare = needs_preparation(self.database_path)
+        except sqlite3.Error as index_error:
+            self._show_error(index_error)
+            return
+        if must_prepare:
+            self._prepare_index()
+            return
         self._has_loaded = True
         self._load_list(with_filter_choices=True)
         if self.subject is not None:
@@ -924,6 +997,25 @@ class ExplorerPanel(ttk.Frame):
             self._details_worker.submit(
                 self._coverage_cache.load, lambda _coverage: None, self._show_error
             )
+
+    def _prepare_index(self) -> None:
+        """Bring an index from an older version up to date, then load it."""
+        if self.is_index_busy():
+            self._set_status("Waiting for the scan to finish...")
+            return  # The scan does the same, and refreshes this panel at the end.
+
+        def show_result(error: Optional[Exception] = None) -> None:
+            self._is_preparing = False
+            if error is not None:
+                self._show_error(error)
+            else:
+                self.refresh()
+
+        self._is_preparing = True
+        self._set_status("Updating the index for this version...")
+        self.run_in_background(
+            lambda: open_index(self.database_path).close(), show_result, show_result
+        )
 
     def _load_list(self, with_filter_choices: bool = False) -> None:
         kind, filters = self.list_kind, self.filters
@@ -977,7 +1069,7 @@ class ExplorerPanel(ttk.Frame):
         )
 
     def _append_recordings(self, rows: list) -> None:
-        self.recordings_table.append_rows(rows)
+        self.recordings_table.append_rows(self._add_new_transcripts(rows))
         self._update_load_more()
 
     def _poll_results(self) -> None:
@@ -1002,7 +1094,7 @@ class ExplorerPanel(ttk.Frame):
     def run_in_background(
         self, work: Callable[[], Any], on_done: Callable[[Any], None],
         on_error: Callable[[Exception], None],
-    ) -> None:
+    ) -> threading.Thread:
         """Run work on its own thread and hand the result to the GUI thread."""
 
         def run() -> None:
@@ -1010,9 +1102,15 @@ class ExplorerPanel(ttk.Frame):
                 message = (on_done, work())
             except Exception as work_error:
                 message = (on_error, work_error)
-            self._result_queue.put((None, 0, *message))
+            self._send_to_window(*message)
 
-        threading.Thread(target=run, daemon=True).start()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    def _send_to_window(self, callback: Callable[[Any], None], result: Any) -> None:
+        """Call back on the GUI thread. May be used from any thread."""
+        self._result_queue.put((None, 0, callback, result))
 
     # -------------------------
     # Name rules
@@ -1089,7 +1187,8 @@ class ExplorerPanel(ttk.Frame):
             for box in (self.system_box, self.department_box)
         )
         filters = Filters(
-            system, department, first_day, last_day, self.search_entry.get().strip()
+            system, department, first_day, last_day, self.search_entry.get().strip(),
+            self.said_entry.get().strip(),
         )
         if filters == self.filters:
             return
@@ -1102,7 +1201,9 @@ class ExplorerPanel(ttk.Frame):
     def _reset_filter_widgets(self) -> None:
         self.system_box.set(ANY_CHOICE)
         self.department_box.set(ANY_CHOICE)
-        for entry in (self.first_day_entry, self.last_day_entry, self.search_entry):
+        for entry in (
+            self.first_day_entry, self.last_day_entry, self.search_entry, self.said_entry
+        ):
             entry.delete(0, "end")
 
     def reset_filters(self) -> None:
@@ -1166,6 +1267,7 @@ class ExplorerPanel(ttk.Frame):
             self.summary_label.configure(text="Choose a talkgroup or radio from the list.")
             self._update_load_more()
             self._update_export_button()
+            self._update_transcribe_button()
             return
 
         subject = details.subject
@@ -1186,9 +1288,11 @@ class ExplorerPanel(ttk.Frame):
         related_table = self.related_tables[subject.kind]
         related_table.set_rows(details.related)
         related_table.pack(fill="both", expand=True)
-        self.recordings_table.set_rows(recordings)
+        self.recordings_table.set_rows(self._add_new_transcripts(recordings))
+        self._show_full_transcript()
         self._update_load_more()
         self._update_export_button()
+        self._update_transcribe_button()
 
     def _build_summary(self, details: SubjectDetails) -> str:
         if not details.recordings:
@@ -1244,6 +1348,147 @@ class ExplorerPanel(ttk.Frame):
         self.recording_menu.tk_popup(event.x_root, event.y_root)
 
     # -------------------------
+    # Transcripts
+    # -------------------------
+
+    def _update_transcribe_button(self) -> None:
+        is_running = self._speech_job is not None
+        self.transcribe_button.configure(text="Stop" if is_running else "Transcribe")
+        can_use = is_running or self.details is not None
+        self.transcribe_button.state(["!disabled" if can_use else "disabled"])
+
+    def _show_transcription_status(self, text: str, is_error: bool = False) -> None:
+        self.transcription_label.configure(
+            text=text, foreground=self.palette.error if is_error else self.palette.text
+        )
+        self.transcription_label.pack(fill="x", padx=(8, 0), pady=(4, 0), before=self.title_label)
+
+    def _toggle_transcription(self) -> None:
+        if self._speech_job is not None:
+            self._speech_job.cancel()
+            self.transcribe_button.state(["disabled"])
+            return
+        if self.details is None:
+            return
+        needs_download = not SpeechFiles(self.database_path).are_installed()
+        if needs_download and not self._confirm_download():
+            return
+
+        job = self._speech_job = SpeechJob(self.database_path)
+        self._new_transcripts = {}
+        subject, filters = self.details.subject, self.filters
+        name = self.details.name or subject.label
+        failed_clips = 0
+        self._update_transcribe_button()
+        self._show_transcription_status("Starting...")
+
+        def work() -> tuple[int, int]:
+            nonlocal failed_clips
+            if needs_download:
+                job.install(
+                    lambda status: self._send_to_window(self._show_transcription_status, status)
+                )
+            connection = open_index_for_reading(self.database_path)
+            try:
+                clips = queries.load_untranscribed(connection, subject, filters)
+            finally:
+                connection.close()
+            if not clips:
+                return 0, 0
+            self._send_to_window(
+                self._show_transcription_status, f"{name}: loading the speech model..."
+            )
+            started, note, done = 0.0, "", 0
+
+            def on_ready(device: str) -> None:
+                nonlocal started, note
+                started = time.monotonic()
+                note = "" if device == "cuda" else " (slow without an NVIDIA card)"
+
+            def on_result(clip: Clip, transcript: Optional[Transcript]) -> None:
+                nonlocal done, failed_clips
+                done += 1
+                failed_clips += transcript is None
+                remaining = (time.monotonic() - started) / done * (len(clips) - done)
+                status = (
+                    f"{name}: {done:,} of {len(clips):,},"
+                    f" {format_remaining(remaining)}{note}"
+                )
+                self._send_to_window(self._show_transcript, (clip, transcript, status))
+
+            job.transcribe(clips, on_ready, on_result)
+            return len(clips), failed_clips
+
+        def on_done(result: tuple[int, int]) -> None:
+            total, failed = result
+            if not total:
+                self._finish_transcription(f"{name}: nothing left to transcribe.")
+                return
+            text = f"{name}: {total - failed:,} recordings transcribed."
+            if failed:
+                text += f" {failed:,} could not be read."
+            self._finish_transcription(text)
+
+        def on_error(error: Exception) -> None:
+            if isinstance(error, TranscriptionCancelled):
+                self._finish_transcription(
+                    f"{name}: stopped. {len(self._new_transcripts):,} recordings transcribed."
+                )
+            else:
+                self._finish_transcription(f"{name}: {error}", is_error=True)
+
+        self._speech_thread = self.run_in_background(work, on_done, on_error)
+
+    def _confirm_download(self) -> bool:
+        size = "4 GB" if has_nvidia_card() else "2 GB"
+        return messagebox.askyesno(
+            "Set up transcribing",
+            "Transcribing needs a speech model and its software. They are downloaded once"
+            f" and take about {size} of disk space.\n\n"
+            "After that everything runs on this computer. Your recordings are never"
+            " uploaded.\n\nDownload now?",
+            parent=self,
+        )
+
+    def _show_transcript(self, result: tuple[Clip, Optional[Transcript], str]) -> None:
+        clip, transcript, status = result
+        self._show_transcription_status(status)
+        if transcript is None:
+            return
+        self._new_transcripts[clip.recording_id] = transcript
+        table = self.recordings_table
+        for index, row in enumerate(table.rows):
+            if row.recording_id == clip.recording_id:
+                table.replace_row(index, self._add_new_transcripts([row])[0])
+                if table.tree.selection() == (str(index),):
+                    self._show_full_transcript()
+                return
+
+    def _add_new_transcripts(self, rows: list) -> list:
+        """Add results that were not saved yet when these rows were loaded."""
+        return [
+            row._replace(transcript=new.text, is_doubtful=new.is_doubtful)
+            if (new := self._new_transcripts.get(row.recording_id)) else row
+            for row in rows
+        ]
+
+    def _finish_transcription(self, text: str, is_error: bool = False) -> None:
+        self._speech_job = None
+        self._show_transcription_status(text, is_error)
+        self._update_transcribe_button()
+        if self.filters.said:  # There may be new matches.
+            self._load_list()
+            if self.subject is not None:
+                self._load_details()
+
+    def _show_full_transcript(self) -> None:
+        rows = self.recordings_table.selected_rows()
+        self.transcript_text.configure(state="normal")
+        self.transcript_text.delete("1.0", "end")
+        self.transcript_text.insert("1.0", format_transcript(rows[0]) if rows else "")
+        self.transcript_text.configure(state="disabled")
+
+    # -------------------------
     # Export
     # -------------------------
 
@@ -1277,10 +1522,11 @@ class ExplorerPanel(ttk.Frame):
                 return write_table_csv(
                     path,
                     ["Started", "Seconds", "TGID or frequency", "Channel", "Radios",
-                     "File", "Missing"],
+                     "File", "Missing", "Transcript", "Doubtful"],
                     (
                         (row.started_at, row.duration, row.talkgroup, row.channel,
-                         row.radios, row.path, int(row.is_missing))
+                         row.radios, row.path, int(row.is_missing), row.transcript,
+                         int(row.is_doubtful))
                         for row in queries.iter_all_recordings(connection, subject, filters)
                     ),
                 )
@@ -1322,6 +1568,9 @@ class ExplorerPanel(ttk.Frame):
         """Stop the background threads. Call before destroying the window."""
         self._is_closed = True
         self.after_cancel(self._poll_job)
+        if self._speech_job is not None:
+            self._speech_job.cancel()
+            self._speech_thread.join(timeout=5)
         self._list_worker.close()
         self._details_worker.close()
 
