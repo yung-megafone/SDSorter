@@ -172,5 +172,43 @@ class HeatmapTests(unittest.TestCase):
             self.assertEqual(expected, matrix[2][0])
 
 
+class EmptyFolderFieldTests(unittest.TestCase):
+    """An empty field must not mean the folder the program was started from."""
+
+    def start(self, start_job, **fields):
+        """Press a start button. Returns (error title or None, job was started)."""
+        window = mock.MagicMock(sort_job_is_running=False, analysis_job_is_running=False)
+        window.explorer_panel.is_applying_names = False
+        for name, text in fields.items():
+            getattr(window, name).get.return_value = text
+        with mock.patch.object(sdsorter.messagebox, "showerror") as show_error, \
+                mock.patch.object(sdsorter.threading, "Thread") as thread:
+            start_job(window)
+        title = show_error.call_args[0][0] if show_error.called else None
+        return title, thread.called
+
+    def test_sort_needs_both_folders(self):
+        for source, destination, expected in (
+            ("", "sorted", ("Invalid source", False)),
+            (".", "", ("Invalid destination", False)),
+            (".", '  ""  ', ("Invalid destination", False)),
+            (".", "sorted", (None, True)),
+        ):
+            with self.subTest(source=source, destination=destination):
+                self.assertEqual(expected, self.start(
+                    sdsorter.SDSorterApplication.start_sort_job,
+                    sort_source_directory_entry=source,
+                    sort_destination_directory_entry=destination,
+                ))
+
+    def test_analysis_needs_a_folder(self):
+        for folder, expected in (("", ("Invalid folder", False)), (".", (None, True))):
+            with self.subTest(folder=folder):
+                self.assertEqual(expected, self.start(
+                    sdsorter.SDSorterApplication.start_analysis_job,
+                    analysis_root_directory_entry=folder,
+                ))
+
+
 if __name__ == "__main__":
     unittest.main()
