@@ -2,8 +2,8 @@
 Speech recognition process, started by sdsorter_transcripts.py.
 
 Runs in its own environment, so it must not import other SDSorter modules.
-Reads one JSON path per line and answers each with one JSON line. Recordings
-are only read.
+Reads one JSON object per line, with a path and a prompt, and answers each with
+one JSON line. Recordings are only read.
 """
 
 import json
@@ -69,10 +69,10 @@ def load_audio(path):
     return resampled.astype("float32")
 
 
-def transcribe(model, audio):
+def transcribe(model, audio, prompt=""):
     segments, _info = model.transcribe(
         audio, language=LANGUAGE, beam_size=5, condition_on_previous_text=False,
-        without_timestamps=True,
+        without_timestamps=True, initial_prompt=prompt or None,
     )
     segments = list(segments)
     text = " ".join(segment.text.strip() for segment in segments).strip()
@@ -128,12 +128,13 @@ def main():
         if is_memory_low(MEGABYTES_TO_CONTINUE):
             answer(fatal="Stopped because memory is almost full. Finished work is saved.")
             return
+        request = json.loads(line)
         try:
-            audio = load_audio(json.loads(line))
+            audio = load_audio(request["path"])
         except (OSError, EOFError, ValueError, wave.Error) as file_error:
             answer(error=str(file_error))
             continue
-        text, confidence = transcribe(model, audio)
+        text, confidence = transcribe(model, audio, request["prompt"])
         answer(text=text, confidence=confidence)
 
 

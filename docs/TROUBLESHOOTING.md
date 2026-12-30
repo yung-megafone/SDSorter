@@ -14,7 +14,7 @@ v0.4.2 and earlier kept their settings and log beside the program instead.
 | File | Contents |
 | --- | --- |
 | `sdsorter_index.db` | The index. While SDSorter runs, there can also be `-wal` and `-shm` files that belong to it |
-| `sdsorter_transcripts.db` | Your [transcripts](USER_MANUAL.md#transcripts) |
+| `sdsorter_transcripts.db` | Your [transcripts and word lists](USER_MANUAL.md#transcripts) |
 | `transcription/` | The speech model and its software. Delete this folder to free the space; your transcripts stay |
 | `sdsorter_name_rules.json` | Your [name rules](NAMES.md) |
 | `sdsorter_settings.json` | The folders and options you last used |

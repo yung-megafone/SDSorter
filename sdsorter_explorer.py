@@ -40,7 +40,11 @@ from sdsorter_transcripts import (
     SpeechJob,
     Transcript,
     TranscriptionCancelled,
+    build_word_list_id,
+    clean_word_list,
     has_nvidia_card,
+    load_word_list,
+    save_word_list,
 )
 
 RESULT_POLL_MILLISECONDS = 50
@@ -679,6 +683,7 @@ class ExplorerPanel(ttk.Frame):
         self.is_index_busy = is_index_busy  # True while a scan is writing.
         self.is_applying_names = False
         self._names_dialog: Optional[tk.Toplevel] = None
+        self._words_dialog: Optional[tk.Toplevel] = None
         self.filters = Filters()
         self.list_kind = "talkgroup"
         self.subject: Optional[Subject] = None
@@ -892,6 +897,14 @@ class ExplorerPanel(ttk.Frame):
             "Turn the speech on this talkgroup or radio into text, newest first, within"
             " the filters. Runs on this computer. Recordings under"
             f" {MINIMUM_SECONDS:.0f} second and finished ones are left out.",
+            self.palette,
+        )
+        self.words_button = self._button(details_bar, "Words...", self.open_words_dialog)
+        self.words_button.pack(side="right", padx=(0, 4))
+        Tooltip(
+            self.words_button,
+            "Tell the speech model which words to expect on this system, and redo"
+            " transcripts with them",
             self.palette,
         )
         self.transcription_label = self._label(details_pane)
@@ -1356,6 +1369,9 @@ class ExplorerPanel(ttk.Frame):
         self.transcribe_button.configure(text="Stop" if is_running else "Transcribe")
         can_use = is_running or self.details is not None
         self.transcribe_button.state(["!disabled" if can_use else "disabled"])
+        self.words_button.state(["!disabled" if self.details is not None else "disabled"])
+        if self._words_dialog is not None and self._words_dialog.winfo_exists():
+            self._words_dialog.update_buttons()
 
     def _show_transcription_status(self, text: str, is_error: bool = False) -> None:
         self.transcription_label.configure(
@@ -1368,16 +1384,33 @@ class ExplorerPanel(ttk.Frame):
             self._speech_job.cancel()
             self.transcribe_button.state(["disabled"])
             return
-        if self.details is None:
-            return
+        if self.details is not None:
+            self.start_transcription(self.details)
+
+    def open_words_dialog(self) -> None:
+        if self._words_dialog is not None and self._words_dialog.winfo_exists():
+            self._words_dialog.lift()
+        elif self.details is not None:
+            try:
+                self._words_dialog = WordsDialog(self, self.details)
+            except (sqlite3.Error, RuntimeError) as store_error:
+                messagebox.showerror("Could not read the words", str(store_error))
+
+    def start_transcription(self, details: SubjectDetails, redo: bool = False) -> None:
+        """
+        Transcribe what is new, or redo what was made with another word list.
+
+        Because redone transcripts carry the current list, a stopped redo
+        continues where it left off.
+        """
         needs_download = not SpeechFiles(self.database_path).are_installed()
         if needs_download and not self._confirm_download():
             return
 
         job = self._speech_job = SpeechJob(self.database_path)
         self._new_transcripts = {}
-        subject, filters = self.details.subject, self.filters
-        name = self.details.name or subject.label
+        subject, filters = details.subject, self.filters
+        name = details.name or subject.label
         failed_clips = 0
         self._update_transcribe_button()
         self._show_transcription_status("Starting...")
@@ -1388,9 +1421,15 @@ class ExplorerPanel(ttk.Frame):
                 job.install(
                     lambda status: self._send_to_window(self._show_transcription_status, status)
                 )
+            words = load_word_list(self.database_path, subject.system)
             connection = open_index_for_reading(self.database_path)
             try:
-                clips = queries.load_untranscribed(connection, subject, filters)
+                if redo:
+                    clips = queries.load_outdated(
+                        connection, subject, filters, build_word_list_id(words)
+                    )
+                else:
+                    clips = queries.load_untranscribed(connection, subject, filters)
             finally:
                 connection.close()
             if not clips:
@@ -1416,13 +1455,16 @@ class ExplorerPanel(ttk.Frame):
                 )
                 self._send_to_window(self._show_transcript, (clip, transcript, status))
 
-            job.transcribe(clips, on_ready, on_result)
+            job.transcribe(clips, words, on_ready, on_result)
             return len(clips), failed_clips
 
         def on_done(result: tuple[int, int]) -> None:
             total, failed = result
             if not total:
-                self._finish_transcription(f"{name}: nothing left to transcribe.")
+                self._finish_transcription(
+                    f"{name}: every transcript already uses the current words." if redo
+                    else f"{name}: nothing left to transcribe."
+                )
                 return
             text = f"{name}: {total - failed:,} recordings transcribed."
             if failed:
@@ -1590,3 +1632,83 @@ def write_table_csv(path: str, headers: list[str], rows) -> int:
             writer.writerow(row)
             count += 1
     return count
+
+
+# ------------------------------------------------------------
+# Word list
+# ------------------------------------------------------------
+
+class WordsDialog(tk.Toplevel):
+    """Edits the words the speech model should expect on one system."""
+
+    def __init__(self, explorer: ExplorerPanel, details: SubjectDetails):
+        self.explorer = explorer
+        self.details = details
+        system = details.subject.system
+        words = load_word_list(explorer.database_path, system)
+
+        super().__init__(explorer, background=explorer.palette.background)
+        self.title(f"Words for {system or 'recordings without a system'}")
+        self.geometry("620x360")
+        self.minsize(520, 300)
+        self.transient(explorer.winfo_toplevel())
+
+        explorer._label(
+            self,
+            "Names, places and jargon that are said on this system, separated by commas."
+            " The speech model then prefers them over words that sound alike. Example:"
+            " cereal, dock door, air handler",
+            wraplength=590, justify="left",
+        ).pack(fill="x", padx=12, pady=(12, 6))
+
+        # Packed from the bottom first, so small windows shrink the text box.
+        actions = ttk.Frame(self, style="Explorer.TFrame")
+        actions.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
+        explorer._button(actions, "Cancel", self.destroy).pack(side="right", padx=(6, 0))
+        explorer._button(actions, "Save", self.save).pack(side="right", padx=(6, 0))
+        self.redo_button = explorer._button(actions, "Save and redo", self.save_and_redo)
+        self.redo_button.pack(side="right")
+        name = details.name or details.subject.label
+        explorer._label(
+            self,
+            "Save uses the words for new transcripts on every talkgroup of this system."
+            f" Save and redo also replaces transcripts of {name} that were made with"
+            " other words, within the current filters.",
+            wraplength=590, justify="left",
+        ).pack(side="bottom", fill="x", padx=12)
+        self.error_label = explorer._label(
+            self, wraplength=590, justify="left", foreground=explorer.palette.error
+        )
+        self.error_label.pack(side="bottom", fill="x", padx=12)
+
+        self.words_text = tk.Text(
+            self, height=5, wrap="word", undo=True, font="TkDefaultFont", padx=6, pady=4,
+            relief="flat", highlightthickness=1, background=explorer.palette.field,
+            foreground=explorer.palette.text, insertbackground=explorer.palette.text,
+            highlightbackground=explorer.palette.border,
+            highlightcolor=explorer.palette.accent,
+        )
+        self.words_text.insert("1.0", words)
+        self.words_text.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+        self.words_text.focus_set()
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.update_buttons()
+
+    def update_buttons(self) -> None:
+        is_running = self.explorer._speech_job is not None
+        self.redo_button.state(["disabled" if is_running else "!disabled"])
+
+    def save(self) -> bool:
+        """Save and close. Returns False if the words cannot be used."""
+        try:
+            words = clean_word_list(self.words_text.get("1.0", "end"))
+            save_word_list(self.explorer.database_path, self.details.subject.system, words)
+        except (ValueError, sqlite3.Error, RuntimeError) as save_error:
+            self.error_label.configure(text=str(save_error))
+            return False
+        self.destroy()
+        return True
+
+    def save_and_redo(self) -> None:
+        if self.save():
+            self.explorer.start_transcription(self.details, redo=True)

@@ -27,7 +27,7 @@ from sdsorter_names import NameRule, apply_rules, apply_rules_to_index
 from sdsorter_transcripts import (
     attach_transcripts,
     create_transcript_store,
-    find_transcript_store,
+    is_store_ready,
 )
 
 INDEX_FILENAME = "sdsorter_index.db"
@@ -370,7 +370,7 @@ def needs_preparation(database_path: Path) -> bool:
     try:
         return (
             read_schema_version(connection) != SCHEMA_VERSION
-            or not find_transcript_store(database_path).exists()
+            or not is_store_ready(database_path)
         )
     finally:
         connection.close()

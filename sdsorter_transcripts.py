@@ -9,6 +9,7 @@ This module has no GUI imports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
 TRANSCRIPTS_FILENAME = "sdsorter_transcripts.db"
-STORE_VERSION = 1
+STORE_VERSION = 2
 MINIMUM_SECONDS = 1.0  # Whisper mostly invents text for shorter recordings.
 
 # Below this confidence, a second speech model rarely heard the same words.
@@ -33,22 +34,36 @@ STOCK_PHRASES = {
     "thanks for watching", "thank you for watching", "bye", "bye bye",
 }
 
+# Whisper reads at most 223 tokens of hints and drops the first ones beyond that.
+MAXIMUM_WORD_LIST_LENGTH = 500
+# Put before a word list. On test recordings this worked better than the list alone.
+RADIO_PHRASES = "Two-way radio. Do you copy? Go ahead. 10-4. Stand by."
+
 MODEL_NAME = "whisper-large-v3-turbo"
 PACKAGES = ["faster-whisper==1.2.1", "ctranslate2==4.9.5"]
 NVIDIA_PACKAGES = ["nvidia-cublas-cu12==12.9.3.13", "nvidia-cudnn-cu12==9.29.0.40"]
 WORKER_PATH = Path(__file__).with_name("sdsorter_transcribe_worker.py")
 
 STORE_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS transcripts (
+CREATE TABLE transcripts (
   content_key TEXT PRIMARY KEY,    -- same as in the index
   text TEXT NOT NULL,              -- empty if no speech was found
   search_text TEXT NOT NULL,       -- see normalize_words()
   is_doubtful INTEGER NOT NULL,
-  confidence REAL,                 -- average log probability; 0 is certain
+  confidence REAL,                 -- average log probability, 0 is certain
   model TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 """
+
+# Version 2 adds word lists. word_list_id tells which list a transcript was made
+# with; see build_word_list_id().
+WORD_LISTS_SCHEMA_SQL = """
+ALTER TABLE transcripts ADD COLUMN word_list_id TEXT NOT NULL DEFAULT '';
+CREATE TABLE word_lists (system TEXT PRIMARY KEY, words TEXT NOT NULL);
+"""
+
+STORE_UPGRADES = (STORE_SCHEMA_SQL, WORD_LISTS_SCHEMA_SQL)
 
 
 # ------------------------------------------------------------
@@ -70,19 +85,41 @@ def find_transcript_store(database_path: Path) -> Path:
     return Path(database_path).with_name(TRANSCRIPTS_FILENAME)
 
 
+def read_store_version(connection: sqlite3.Connection) -> int:
+    return connection.execute("PRAGMA user_version").fetchone()[0]
+
+
+def is_store_ready(database_path: Path) -> bool:
+    """Tell whether the store exists and has the current layout."""
+    store_path = find_transcript_store(database_path)
+    if not store_path.exists():
+        return False
+    connection = sqlite3.connect(
+        store_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30
+    )
+    try:
+        return read_store_version(connection) == STORE_VERSION
+    finally:
+        connection.close()
+
+
 def open_transcript_store(database_path: Path) -> sqlite3.Connection:
     """Open the transcripts for writing, creating the file when needed."""
     connection = sqlite3.connect(str(find_transcript_store(database_path)), timeout=30)
     try:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = NORMAL")
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version > STORE_VERSION:
-            raise RuntimeError("The transcripts were made by a newer SDSorter.")
-        if version < STORE_VERSION:
-            connection.executescript(
-                f"BEGIN;{STORE_SCHEMA_SQL}PRAGMA user_version = {STORE_VERSION};COMMIT;"
-            )
+        if read_store_version(connection) != STORE_VERSION:
+            # Take the lock before looking again: another connection may be upgrading.
+            connection.execute("BEGIN IMMEDIATE")
+            version = read_store_version(connection)
+            if version > STORE_VERSION:
+                raise RuntimeError("The transcripts were made by a newer SDSorter.")
+            for schema_sql in STORE_UPGRADES[version:]:
+                for statement in schema_sql.split(";"):  # executescript() would commit.
+                    connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {STORE_VERSION}")
+            connection.commit()
     except BaseException:
         connection.close()
         raise
@@ -101,7 +138,9 @@ def attach_transcripts(connection: sqlite3.Connection, database_path: Path) -> N
             "ATTACH ? AS transcript_store", (store_path.resolve().as_uri() + "?mode=ro",)
         )
     else:
-        connection.execute(STORE_SCHEMA_SQL.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+        for schema_sql in STORE_UPGRADES:
+            for statement in schema_sql.split(";"):
+                connection.execute(statement.replace("CREATE TABLE", "CREATE TEMP TABLE"))
 
 
 def read_transcript_version(connection: sqlite3.Connection) -> int:
@@ -109,6 +148,58 @@ def read_transcript_version(connection: sqlite3.Connection) -> int:
     row = connection.execute("PRAGMA transcript_store.data_version").fetchone()
     return row[0] if row else 0
 
+
+# ------------------------------------------------------------
+# Word lists
+# ------------------------------------------------------------
+
+def clean_word_list(text: str) -> str:
+    """Return the entries separated by ", ". Raises ValueError if there are too many."""
+    entries: dict[str, str] = {}
+    for entry in re.split(r"[,;\n]", text):
+        entry = " ".join(entry.split())
+        if entry:
+            entries.setdefault(entry.casefold(), entry)
+    words = ", ".join(entries.values())
+    if len(words) > MAXIMUM_WORD_LIST_LENGTH:
+        raise ValueError(
+            f"The list has {len(words)} characters, but the speech model can only use"
+            f" {MAXIMUM_WORD_LIST_LENGTH}. Keep the words it gets wrong most often."
+        )
+    return words
+
+
+def build_word_list_id(words: str) -> str:
+    return hashlib.blake2b(words.encode(), digest_size=8).hexdigest() if words else ""
+
+
+def build_prompt(words: str) -> str:
+    return f"{RADIO_PHRASES} {words}." if words else ""
+
+
+def load_word_list(database_path: Path, system: str) -> str:
+    connection = open_transcript_store(database_path)
+    try:
+        row = connection.execute(
+            "SELECT words FROM word_lists WHERE system = ?", (system,)
+        ).fetchone()
+    finally:
+        connection.close()
+    return row[0] if row else ""
+
+
+def save_word_list(database_path: Path, system: str, words: str) -> None:
+    connection = open_transcript_store(database_path)
+    try:
+        connection.execute("INSERT OR REPLACE INTO word_lists VALUES (?, ?)", (system, words))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+# ------------------------------------------------------------
+# Transcripts
+# ------------------------------------------------------------
 
 class Clip(NamedTuple):
     recording_id: int
@@ -122,14 +213,15 @@ class Transcript(NamedTuple):
 
 
 def store_transcript(
-    connection: sqlite3.Connection, content_key: str, text: str, confidence: float
+    connection: sqlite3.Connection, content_key: str, text: str, confidence: float,
+    word_list_id: str,
 ) -> Transcript:
     transcript = Transcript(text, is_doubtful(text, confidence))
     connection.execute(
-        "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO transcripts VALUES (?,?,?,?,?,?,?,?)",
         (
             content_key, text, f" {normalize_words(text)} ", int(transcript.is_doubtful),
-            confidence, MODEL_NAME, datetime.now().isoformat(" ", "seconds"),
+            confidence, MODEL_NAME, datetime.now().isoformat(" ", "seconds"), word_list_id,
         ),
     )
     connection.commit()
@@ -289,15 +381,18 @@ class SpeechJob:
     def transcribe(
         self,
         clips: list[Clip],
+        words: str,
         on_ready: Callable[[str], None],
         on_result: Callable[[Clip, Optional[Transcript]], None],
     ) -> None:
         """
         Transcribe the clips in order, saving each result before the next one.
+        words is a cleaned word list, or empty. A result replaces an earlier one.
 
         on_ready gets "cuda" or "cpu". on_result gets None for a clip that could
         not be read; it is tried again next time.
         """
+        word_list_id, prompt = build_word_list_id(words), build_prompt(words)
         connection = open_transcript_store(self.database_path)
         process = None
         try:
@@ -310,7 +405,7 @@ class SpeechJob:
             on_ready(self._read_reply(process)["device"])
             for clip in clips:
                 try:
-                    process.stdin.write(json.dumps(clip.path) + "\n")
+                    process.stdin.write(json.dumps({"path": clip.path, "prompt": prompt}) + "\n")
                     process.stdin.flush()
                 except OSError:
                     self._raise_for_exit("The speech model stopped. Finished work is saved.")
@@ -318,7 +413,8 @@ class SpeechJob:
                 transcript = None
                 if "text" in reply:
                     transcript = store_transcript(
-                        connection, clip.content_key, reply["text"], reply["confidence"]
+                        connection, clip.content_key, reply["text"], reply["confidence"],
+                        word_list_id,
                     )
                 on_result(clip, transcript)
         finally:

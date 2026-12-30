@@ -74,9 +74,11 @@ Speech is recognized by Whisper large-v3-turbo, an open model that runs on your 
 
 **Accuracy.** Clear audio comes out readable. Digital voice, noise and radio jargon cause mistakes, and Whisper sometimes writes "Thank you" when nobody spoke. A transcript is marked "(?)" if it is only such a phrase or if the model's own confidence was low. Neither catches every mistake.
 
+**Word lists.** In a test with 170 recordings from a food plant, a list with 11 entries changed "serial" to "cereal" in most places: "serial" went from 7 to 1, and "cereal" from 3 to 9. A list of words that did not belong there added none of them. The text was not checked against the audio, and a list can still turn a similar word into one of yours.
+
 **Memory.** The model needs about 2 GB. It runs as a separate program, so a failure does not affect SDSorter. On Linux it does not start when memory is short, stops before memory is full, and is the first program the system closes if that happens anyway.
 
-**Storage.** Transcripts are kept in `sdsorter_transcripts.db`, not in the recordings. They belong to the recording, so copies share one and they survive a new index.
+**Storage.** Transcripts are kept in `sdsorter_transcripts.db`, not in the recordings. They belong to the recording, so copies share one and they survive a new index. Word lists are kept there too, under the name the system has in Explore. If you rename the system, enter its list again.
 
 ## Changing the thresholds
 

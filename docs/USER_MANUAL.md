@@ -148,6 +148,12 @@ Click a row to open it. The lines at the top give the first and last time heard,
 - Recordings under 1 second are left out, because the model mostly makes up text for them.
 - "(?)" marks text that is probably wrong. "(no speech found)" means just that.
 
+**Words...** makes the text better. Enter names, places and jargon that are said on the system, separated by commas, such as `cereal, dock door, air handler`. The model then prefers them over words that sound alike.
+
+- There is one list for each system, of up to 500 characters. The words it gets wrong most often help most.
+- **Save** uses the list for new transcripts.
+- **Save and redo** also redoes finished transcripts of the open talkgroup or radio, within the filters, if they were made with a different list. The new text replaces the old. After **Stop**, press it again to continue.
+
 **Said** finds recordings by their text, everywhere in Explore. `air handler` finds those words next to each other, in any case. The last word may be unfinished. The lists, totals and charts then count only matching recordings, and recordings that have not been transcribed are never found.
 
 > [!IMPORTANT]

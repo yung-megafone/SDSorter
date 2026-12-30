@@ -10,7 +10,7 @@ In the source code, but not yet in a packaged download.
 
 - **Explore tab.** Open a talkgroup to see when it is used and which radios use it, or a radio to see every talkgroup it was heard on. Includes usual hours in words, bursts, a weekday and hour heatmap, a daily timeline, airtime, filters, playback and CSV export.
 - **Recording index.** Analyze remembers what it has read, so later scans read only new or changed files. Copies of a recording count once, and the history of deleted files is kept.
-- **Transcribe.** Turn the recordings of a talkgroup or radio into text on your own computer, then find recordings by what was said. It can be stopped at any time and continues where it left off. Needs a one-time download, and an NVIDIA card to be fast.
+- **Transcribe.** Turn the recordings of a talkgroup or radio into text on your own computer, then find recordings by what was said. It can be stopped at any time and continues where it left off. Needs a one-time download, and an NVIDIA card to be fast. A word list for each system improves names and jargon, and finished transcripts can be redone with it.
 - **Names.** Exact or regex rules merge renamed or misspelled systems, departments and channels, with a live preview and suggestions. Rules change only the index and can be undone.
 - Talkgroup and radio IDs in Analyze, read from the scanner's own metadata, in decimal or hex. The number behind a named radio is read too.
 - A year selector for the daily heatmap.

@@ -529,20 +529,41 @@ def iter_all_recordings(
         last_row = page[-1]
 
 
-def load_untranscribed(
-    connection: sqlite3.Connection, subject: Subject, filters: Filters
+def _load_clips(
+    connection: sqlite3.Connection, subject: Subject, filters: Filters,
+    condition: str, condition_values: list,
 ) -> list[Clip]:
-    """Return the recordings that can still be transcribed, newest first."""
-    source, values = build_subject_source(subject, replace(filters, said=""))
+    source, values = build_subject_source(subject, filters)
     return [
         Clip(*row)
         for row in connection.execute(
             "SELECT r.id, r.content_key,"
             " (SELECT path FROM files f WHERE f.recording_id = r.id AND NOT f.missing"
             f" ORDER BY path LIMIT 1) AS path{source} AND r.duration >= ?"
-            " AND path IS NOT NULL AND NOT EXISTS"
-            " (SELECT 1 FROM transcripts t WHERE t.content_key = r.content_key)"
+            f" AND path IS NOT NULL AND {condition}"
             " ORDER BY r.started_at DESC, r.id DESC",
-            values + [MINIMUM_SECONDS],
+            values + [MINIMUM_SECONDS] + condition_values,
         )
     ]
+
+
+def load_untranscribed(
+    connection: sqlite3.Connection, subject: Subject, filters: Filters
+) -> list[Clip]:
+    """Return the recordings that can still be transcribed, newest first."""
+    return _load_clips(
+        connection, subject, replace(filters, said=""),
+        "NOT EXISTS (SELECT 1 FROM transcripts t WHERE t.content_key = r.content_key)", [],
+    )
+
+
+def load_outdated(
+    connection: sqlite3.Connection, subject: Subject, filters: Filters, word_list_id: str
+) -> list[Clip]:
+    """Return recordings transcribed with another word list, newest first."""
+    return _load_clips(
+        connection, subject, filters,
+        "EXISTS (SELECT 1 FROM transcripts t WHERE t.content_key = r.content_key"
+        " AND t.word_list_id != ?)",
+        [word_list_id],
+    )

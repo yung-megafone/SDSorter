@@ -210,6 +210,30 @@ class TranscriptionPanelTests(ExplorerPanelTestCase):
         self.wait_for(lambda: len(self.panel.list_table.rows) == 1)
         self.assertEqual(FIRE, self.panel.list_table.rows[0].subject)
 
+    def test_words_and_redo(self):
+        self.assertTrue(self.panel.words_button.instate(["disabled"]))
+        self.open(FIRE)
+        self.panel.transcribe_button.invoke()
+        self.finish()
+        self.panel.words_button.invoke()
+        dialog = self.panel._words_dialog
+        dialog.words_text.insert("1.0", "x" * 600)
+        dialog.redo_button.invoke()
+        self.assertIn("characters", dialog.error_label.cget("text"))
+        self.assertIsNone(self.panel._speech_job)
+        dialog.words_text.delete("1.0", "end")
+        dialog.words_text.insert("1.0", "cereal")
+        dialog.redo_button.invoke()
+        self.assertFalse(dialog.winfo_exists())
+        self.finish()
+        tree = self.panel.recordings_table.tree
+        self.assertEqual({"Cereal line."}, {tree.set(i, "2") for i in "012"})
+        self.panel.words_button.invoke()
+        self.assertEqual("cereal", self.panel._words_dialog.words_text.get("1.0", "end").strip())
+        self.panel._words_dialog.redo_button.invoke()
+        self.finish()
+        self.assertIn("already", self.panel.transcription_label.cget("text"))
+
     def test_stopping(self):
         write_wav(self.audio, "2025-03-01_13-00-00.wav", channel="Fire")  # Takes long.
         self.scan()
