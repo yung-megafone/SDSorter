@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+
+# Local data: never commit recordings, databases, logs or settings
+*.wav
+*.WAV
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
+sdsorter_settings.json
+fixtures/
+
+sdsorter_name_rules.json
